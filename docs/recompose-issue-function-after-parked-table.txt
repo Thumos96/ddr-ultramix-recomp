@@ -1,0 +1,175 @@
+DRAFT -- recompose bug report (not yet filed)
+Repository: https://github.com/Joshspeakman/recompose
+=====================================================================
+
+Title:
+  Function finder: a function that follows a switch table parked after
+  a tail jump is swallowed by the function before it, so its taken
+  address is never a start (DDR Ultramix: crash on Challenge Mode's
+  mission select)
+
+
+Summary
+-------
+tools/disasm/functions.py, _find_function_end(): after any unconditional
+jmp, the walk asks _table_after() whether a jump table follows and, if one
+does, steps over it and carries on decoding. That is right for MSVC's
+memcpy shape -- dispatch, table, then the cases and the epilogue -- but MSVC
+also parks a function's switch table at the very end of the function, after
+its last instruction, when the dispatch was earlier and every case is
+before the table. If that last instruction is a jmp (a tail call), the walk
+steps over the table and decodes the *next* function as part of this one,
+up to that function's ret.
+
+The next function is then inside another function's extent, so every pass
+that requires a target to land in unclaimed bytes refuses it --
+_pass_imm_ref_targets (inside_a_function) for `mov [reg], imm` callbacks,
+and the data-table pass for pointers in .rdata. Its entry is never a
+function start, every call to it is an unresolved indirect call, and the
+title runs on with a shifted stack and callee-saved registers.
+
+
+Environment
+-----------
+- recompose: main at fba4626 plus local changes (none in tools/disasm)
+- Host: Windows 11 x64, Python 3.14, MSVC (Visual Studio Build Tools 2026)
+
+
+Game
+----
+- Dance Dance Revolution Ultramix (USA), retail, title ID 4B4E0019.
+
+
+Steps to reproduce
+------------------
+1. scripts/recompile.py on the title (no seed for 0x0001EBB0).
+   disasm/functions.json has sub_0001E8F0 = 0x0001E8F0..0x0001EC97 and no
+   function at 0x0001EBB0.
+2. Run the title: Challenge Mode, stay on the mission list. A few seconds
+   in, when its background movie changes (Partition5\jrotla.xmv opens):
+
+   [ICALL] unresolved call target 0x0001EBB0 -- 1 time(s)
+     callers: 0x000110C5 <- 0x004FF8F0 <- 0x00503030 <- 0x00059B84 ...
+   [ABI] sub_00011090: ebx esi edi esp-too-high
+         esp +8, expected +4 (ret 0); ebx 00FE0960->00503030
+         esi 00503030->00059B84 edi 004FF8F0->00FE0960 ...
+   ...
+   [CRASH] Access violation ... Xbox VA of fault: 0xF8279000
+     in sub_00063D30+0x80, called from sub_000121A0 (edi 0x004FF8F7,
+     which its caller set to 0x004FF8F0)
+
+
+Diagnosis
+---------
+The code around the missing function:
+
+  0x0001E921  jmp  dword ptr [edx*4 + 0x1EB90]   ; sub_0001E8F0's switch
+  ...                                           ; its 8 cases, 0x1E928..0x1EB19
+  0x0001EB89  jmp  0x00011080                   ; its last instruction, a tail call
+  0x0001EB8E  mov  edi, edi                     ; alignment
+  0x0001EB90  dd 0x1E928, 0x1E94E, 0x1E9B7, 0x1EA0F,
+                 0x1EA35, 0x1EAAD, 0x1EACF, 0x1EB19
+  0x0001EBB0  sub  esp, 8                       ; the next function (no padding)
+  ...
+  0x0001EC96  ret
+
+  0x0001ECB1  mov  dword ptr [eax], 0x1EBB0     ; its only reference: a
+                                                ; screen task's callback
+
+Instrumenting _pass_imm_ref_targets for 0x0001EBB0 (a wrapper around it,
+same run as the pipeline's, no seed):
+
+  refs ['0x1ecb1'] | known start False | covered by ('0x1e8f0', '0x1ec97')
+  decoded at target True | returning body True | padded entry False
+  reached by fall-through False
+
+So the target passes every test of its own and is refused only because
+sub_0001E8F0's measured extent covers it, and the extent covers it because
+_find_function_end stepped over the table after `jmp 0x11080`. (The
+BLiNX 0x0011F7E0 note in _reached_by_fall_through is a near relative: a
+function after a switch's byte table, refused by another guard.)
+
+The same shape hides a second function in this title: 0x00078410, the one
+entry of a vtable at .rdata 0x001CFC94, inside sub_000781D0. Not yet seen
+called; seeded title-side as well.
+
+
+Proposed fix
+------------
+Step over a table found after an unconditional jmp only when this body
+still has a branch target at or past the table's end; otherwise the table
+is the end of the function.
+
+--- a/tools/disasm/functions.py
++++ b/tools/disasm/functions.py
+@@ _find_function_end
+             if insn.is_jump and not insn.is_cond_jump:
+                 skipped = self._table_after(insn.end_address, upper)
+                 if skipped is not None:
+                     if skipped > max_addr:
+                         max_addr = skipped
+-                    addr = skipped
+-                    continue
++                    # Carry on past the table only when this body still
++                    # branches there (memcpy's cases follow its table). A
++                    # table parked after the last instruction ends the
++                    # function; whatever follows is the next one.
++                    if max_target >= skipped:
++                        addr = skipped
++                        continue
++                    break
+
+memcpy still works: its dispatch's own entries put max_target past the
+table. A dispatch whose cases are all before the table, or a tail jmp with
+a table after it, now ends at the table.
+
+Proposed test (tools/disasm/test_function_end.py, same helpers):
+
+def test_a_table_parked_after_a_tail_call_ends_the_function():
+    # DDR Ultramix's sub_0001E8F0, addresses preserved.
+    insns = [
+        _Insn(0x1E8F0, 6),
+        _Insn(0x1E921, 7, "jmp", is_jump=True, jump_table=0x1EB90),
+        _Insn(0x1E928, 5),
+        _Insn(0x1EB19, 0x70),                           # the cases' code
+        _Insn(0x1EB89, 5, "jmp", target=0x11080, is_jump=True),
+        _Insn(0x1EB8E, 2),                              # mov edi, edi
+        _Insn(0x1EBB0, 3),                              # the next function
+        _Insn(0x1EBB3, 4),
+        _Insn(0x1EC96, 1, "ret", is_ret=True),
+    ]
+    det = _detector(insns, jump_tables={0x1EB90: 0x1EBB0},
+                    entries={0x1EB90: [0x1E928, 0x1E94E, 0x1E9B7, 0x1EA0F,
+                                       0x1EA35, 0x1EAAD, 0x1EACF, 0x1EB19]})
+    det.engine.by_addr[0x1E8F6] = _Insn(0x1E8F6, 0x1E921 - 0x1E8F6)
+    det.engine.by_addr[0x1E92D] = _Insn(0x1E92D, 0x1EB19 - 0x1E92D)
+    end = det._find_function_end(0x1E8F0, next_func=0x1ECA0, sec_end=0x30000)
+    assert end == 0x1EBB0, f"expected the table's end {0x1EBB0:#x}, got {end:#x}"
+
+
+Verification
+------------
+On a copy of tools/ outside the repository:
+- The new test fails without the change (the walk runs past the table,
+  0x1EBB7 in the test) and passes with it.
+- tools/disasm's suite: 147 passed with the change, as without it.
+- tools.disasm on DDR Ultramix's default.xbe, same seeds, before / after:
+  7,811 -> 7,813 functions. New: 0x0001EBB0 (imm_ref_target) and
+  0x00078410 (after_switch_table). 27 functions end earlier; the bytes they
+  lose are int3 padding after a parked table (22 of them, 4-12 bytes), a
+  byte index table (sub_00021A30, sub_0008FC80, sub_00134A04; 0x00021AE0
+  after sub_00021A30's table is a function in both runs), or the two
+  functions above. No function loses an instruction of its own.
+- The title, built with both addresses seeded (the same functions the
+  change finds): Challenge Mode's mission list through the movie change,
+  ~70 s, no crash, no unresolved call; a Training Mode song likewise. Only
+  the 8 known C-runtime ABI reports.
+- Not tested: other titles. The change touches every function that ends
+  in a jmp followed by a table, so the titles the existing tests name
+  (Burnout 2, TimeSplitters 2, BLiNX, JSRF, Halo) are worth a rerun.
+
+
+Title-side workaround
+---------------------
+DDR Ultramix seeds 0x0001EBB0 and 0x00078410 in
+config/seeds/4B4E0019.json.

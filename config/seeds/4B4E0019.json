@@ -1,0 +1,52 @@
+[
+ {
+  "start": "0x0009EAED",
+  "observed": true,
+  "note": "PsCreateSystemThreadEx StartContext1 observed at runtime; decodes as a function body."
+ },
+ {
+  "start": "0x00180BBE",
+  "observed": true,
+  "note": "Indirect-call target observed at runtime; decodes as a function body."
+ },
+ {
+  "start": "0x001A8840",
+  "observed": true,
+  "note": "Indirect-call target observed at runtime; decodes as a function body."
+ },
+ {
+  "start": "0x001A907E",
+  "observed": true,
+  "note": "Indirect-call target observed at runtime; decodes as a function body."
+ },
+ {
+  "start": "0x00046420",
+  "observed": true,
+  "note": "Indirect-call target observed at runtime; decodes as a function body."
+ },
+ {
+  "start": "0x0004AF10",
+  "observed": true,
+  "note": "Indirect-call target observed at runtime; decodes as a function body."
+ },
+ {
+  "start": "0x000401C0",
+  "observed": true,
+  "note": "Indirect-call target observed at runtime (screen handler, called from 0x000110C5; registered by push+call 0x00043040). Decodes as a function body after int3 padding."
+ },
+ {
+  "start": "0x0001BF20",
+  "observed": false,
+  "note": "Screen handler stored by mov [eax], imm after call 0x00011000 (at 0x0001C144), like 0x00046420 and 0x0004AF10; same state switch on [arg+4]. Found by scanning, not yet seen called."
+ },
+ {
+  "start": "0x0001EBB0",
+  "observed": true,
+  "note": "Screen task callback stored by mov [eax], 0x1EBB0 after call 0x00011000 (at 0x0001ECB1); called from 0x000110C5 on Challenge Mode's mission select after a few seconds. Follows a jump table, so the finder missed it; unresolved, it returned with esp +4 and ebx/esi/edi shifted, and sub_000121A0 then crashed in sub_00063D30 with edi = 0x004FF8F7. A scan of every code address .text stores or pushes found no other missing callback there; 0x00078410 (below, a pointer in .rdata) is hidden the same way."
+ },
+ {
+  "start": "0x00078410",
+  "observed": false,
+  "note": "The one entry of a vtable at .rdata 0x001CFC94 (installed by mov [ecx], 0x1CFC94 at 0x000785A2). Hidden the same way as 0x0001EBB0: sub_000781D0 ends in an unconditional jmp and a parked switch table, and the finder's end walk stepped over the table into this function, so it was covered and never a start. Found by running recompose's finder with the table step limited to tables whose function still branches past them; not yet seen called."
+ }
+]

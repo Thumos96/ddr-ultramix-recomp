@@ -1,0 +1,78 @@
+DRAFT -- recompose feature change (not a bug; not yet offered upstream)
+Repository: https://github.com/Joshspeakman/recompose
+=====================================================================
+
+Title:
+  Texture dump and replacement (a Textures tab), per-launch log files and
+  a log window (Debug tab), and a title switch to leave out Widescreen
+
+
+What it adds
+------------
+1. Textures (src/d3d/d3d8_texreplace.c, new)
+   - Dump: each texture's level 0, once, as
+     <dir>/dump/<w>x<h>_<xbox format %02X>_<hash %016llX>.png
+     (BC1-3, 32-bit ARGB/XRGB/ABGR, 565/1555/4444, L8/A8/R8G8; swizzled
+     formats unswizzled). Render targets, depth, P8 and textures rewritten
+     more than 3 times (video frames) are skipped.
+   - Load: every *.png under <dir>/load/ whose name ends in _<hash>.png
+     replaces that texture, at any size (R8G8B8A8, box-filtered mips).
+   - Hash: FNV-1a 64 over {format, width, height} and the level-0 bytes.
+   - Packs: each folder directly in <dir>/load/ is a pack, switched by name
+     (texture_packs_off / RECOMP_TEXTURE_PACKS_OFF, "|name|name|"); files in
+     load/ itself are a pack listed first; the first pack by name wins a
+     hash two packs replace.
+   - Live: every hashed texture is on a list until the title frees it
+     (D3D8Texture.rep_slot; d3d8_release_hook, called by tex_Release), so
+     switching loading or a pack, or reloading the folder, re-chooses every
+     live texture at once and rebinds the stages (d3d8_rebind_textures in
+     d3d8_device.c). A switched-off pack's images are freed.
+   - <dir>: RECOMP_TEXTURE_DIR, else <exe dir>/textures/<title id>.
+   - Settings: texture_dump / RECOMP_TEXTURE_DUMP (default 0),
+     texture_load / RECOMP_TEXTURE_LOAD (default 1).
+   - Hook: d3d8_level0_hook, called by tex_UnlockRect after level 0 is
+     uploaded (d3d8_resources.c) and installed by d3d8_CreateDevice, so
+     tests that compile d3d8_resources.c alone still link. D3D8Texture
+     gains rep_active, own_srv, rep_key, rep_changes (d3d8_internal.h);
+     tex_Release frees own_srv when a replacement is active.
+
+2. Log (src/platform/host_main_win32.c, host_main_posix.c, host_main.h)
+   - host_setup_output_ex(path, bytes, per_launch): per_launch writes
+     <exe dir>\logs\YYYYMMDD-HHMMSS.txt, newest 20 kept; otherwise
+     <exe>.log as before. host_setup_output is _ex(..., 0).
+   - Started from a terminal: the log is still written to the file and a
+     thread copies it to the terminal (before: terminal only, no file).
+     The thread drains what is left at exit.
+   - host_log_window(on): AllocConsole, its close button removed (closing
+     a console ends the process), the same copy thread.
+   - host_log_path, host_log_window_open, host_log_terminal.
+   - Captured output (a pipe or file) is left alone, as before.
+   - POSIX: stubs (no window; _ex is host_setup_output).
+
+3. Menu (src/hle/hle_menu.cpp, d3d8_xbox.h)
+   - Debug tab "Log": Log window (log_window / RECOMP_LOG_WINDOW, opened
+     at start when 1), "A log file for each launch" (log_files, from the
+     next start; the title passes it to host_setup_output_ex), this run's
+     path, "Open the log's folder".
+   - A Textures tab (between Picture and Debug): the two switches,
+     counts, folder, "Look for new replacements", "Open the textures
+     folder". kTabNames and the LB/RB tab indexes move up by one.
+
+4. widescreen_option (recomp_config.c/.h, hle_menu.cpp, d3d8_display.c)
+   - A title setting, `widescreen_option = 0` (RECOMP_WIDESCREEN_OPTION),
+     for a game drawn for 4:3 only: no Widescreen switch in the Display
+     tab, and recomp_widescreen_on() reads `widescreen` as off everywhere
+     it was read (display policy, recomp_widescreen_resolve, the guest's
+     AV widescreen flag), so a stale `widescreen = 1` does nothing.
+
+
+Tested (DDR Ultramix, Windows, D3D11)
+-------------------------------------
+See the title repository's CLAUDE.md ("Texture dump and replacement, and
+the log", 2026-12-07). In short: 24 dumps decode with coherent pixels;
+22 magenta replacements drawn (0% -> up to 94.5% magenta frames); log
+files from Explorer and terminal launches; the log window opens from a
+console-less start; the smoke tests in tests/d3d8_smoke still link.
+
+Not tested: Vulkan backend, POSIX, BC2/BC3 and 16-bit formats against
+real data.

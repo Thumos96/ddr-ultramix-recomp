@@ -1,0 +1,143 @@
+DRAFT -- recompose bug report (not yet filed)
+Repository: https://github.com/Joshspeakman/recompose
+=====================================================================
+
+Title:
+  Per-frame CPU: the guest spins in CDevice_KickOff waiting out the NV2A
+  ack thread's idle wait, and getenv() runs at every Swap (DDR Ultramix,
+  360 fps)
+
+
+Summary
+-------
+Two costs on the guest's main thread, both in the runtime, found by
+profiling a song in DDR Ultramix at 360 fps (2.78 ms a frame):
+
+1. The NV2A ack thread answers the first handshake after a quiet spell
+   only when its idle wait ends (RECOMP_NV2A_ACK_IDLE_US, 500 us on
+   Windows). A title that waits for the next frame between frames is
+   quiet before every Swap, so CDevice_KickOff's PFB flush
+   (`or [0xFD100410], 0x10000` then spin until clear, XDK 5659 at
+   0x00104010) spins until that wait ends: 0.56 ms a frame, a third of
+   the main thread's work. Meanwhile the thread yield-polls for 1 ms after
+   every change (busy phase), which here is about half a core.
+
+2. getenv() at every Swap and at other per-call sites: ram_dump_at_swap()
+   reads RECOMP_RAM_DUMP before its "parsed" check; D3DDevice_SetViewport
+   reads RECOMP_HLE_D3D8_TRACE_VIEWPORT on every call; the P8 check in
+   hle_d3d8_texture.c reads RECOMP_HLE_D3D8_P8 on every palette sync. The
+   CRT's getenv walks the environment each time: 0.32 ms a frame
+   (strchr/wcscat_s under them in the profile).
+
+
+Environment
+-----------
+- recompose: main at fba4626 plus local changes
+- Host: Windows 11 x64, MSVC (Visual Studio Build Tools 2026), AMD GPU,
+  360 Hz display, Vulkan renderer
+
+
+Game
+----
+- Dance Dance Revolution Ultramix (USA), retail, title ID 4B4E0019,
+  XDK 5659. One Training Mode song, frame cap 360.
+
+
+Measurements
+------------
+RECOMP_SAMPLE=250 from 45 s (in the song), RECOMP_NV2A_ACK_STATS=1, one
+song per run; "per frame" = samples x frame time / total samples of the
+guest main thread.
+
+                         main thread   spin in     getenv   ack thread
+                         per frame     KickOff              (of a core)
+  as on main             1.48 ms       0.56 ms     0.32 ms  45-55%
+  getenv cached          1.54 ms       0.60 ms     0        45-51%
+  IDLE_US=50             1.30 ms       0.42 ms     0.34 ms  46-50%
+  IDLE_US=0              1.03 ms       0.09 ms     0.29 ms  92-96%
+  wake at GPU waits      1.01-1.07 ms  0.07-0.09   0        50-57%
+  wake + BUSY_WINDOW 250 0.97-0.99 ms  0.06-0.07   0        20-25%
+  wake + BUSY_WINDOW 100 0.99 ms       0.07 ms     0        9-13%
+  wake + BUSY_US=50      1.21 ms       0.16 ms     0        0.5-1.7%
+
+Caching getenv alone saves nothing on the main thread: the time moves
+into the KickOff spin (the Swap starts earlier and waits longer). Both
+changes together take the main thread from 1.48 to ~1.0 ms a frame. All
+runs held 360 fps (display-bound). Frame-time spikes of 8-25 ms appeared
+in some runs of every configuration, including two runs of the same
+build, so the machine's background load decided them; they are not
+attributed to any setting here.
+
+
+Proposed fix
+------------
+1. xbox_memory_layout.c: an auto-reset event the ack thread's idle wait
+   also waits on (host_timer_wait_us_or_event), and
+   xbox_NV2A_AckWake() to signal it and mark activity (the thread's busy
+   phase restarts). RECOMP_NV2A_ACK_WAKE=0 turns it off.
+   hle_d3d8_vertex.c wait_point() -- CDevice_KickOff,
+   D3D_KickOffAndWaitForIdle, D3D_BlockOnTime, D3D_BlockOnResource,
+   D3DResource_BlockUntilNotBusy -- calls it before the original runs.
+
+     static HANDLE g_ack_wake;                /* auto-reset */
+     static volatile LONG g_ack_kicks;
+     void xbox_NV2A_AckWake(void)
+     {
+         if (g_ack_wake) {
+             InterlockedIncrement(&g_ack_kicks);
+             SetEvent(g_ack_wake);
+         }
+     }
+     ...nv2a_ack_wait():
+     if (g_ack_kicks != seen_kicks) {         /* a GPU wait is starting */
+         seen_kicks = g_ack_kicks;
+         quiet_since = now.QuadPart;
+         busy_quiet_passes = 0;
+     }
+     ...
+     if ((g_ack_wake ? host_timer_wait_us_or_event(timer, idle_us, g_ack_wake, 50)
+                     : host_timer_wait_us_coarse(timer, idle_us, 50)) == HOST_WAIT_NOT_ARMED)
+         Sleep(1);
+
+2. The busy phase's length as RECOMP_NV2A_ACK_BUSY_WINDOW_US (default
+   1000, unchanged): with the wake, a title can poll for less. DDR
+   Ultramix sets 250 (helper 20-25% of a core instead of ~50%, no change
+   on the main thread). Not made the default: measured on one title.
+
+3. Read once: RECOMP_RAM_DUMP in ram_dump_at_swap (before its parse),
+   RECOMP_HLE_D3D8_TRACE_VIEWPORT in D3DDevice_SetViewport,
+   RECOMP_HLE_D3D8_P8 in the P8 check (static, -1 until read). Behaviour
+   is unchanged unless a variable is changed while the process runs,
+   which none of them is meant for.
+
+4. (Later the same day.) SetEvent is a system call and a title kicks off
+   many times a frame: in DDR's menus it was 6.6% of the main thread, in a
+   song 11%. The thread now raises g_ack_sleeping around its idle wait and
+   xbox_NV2A_AckWake signals only then (the kick count is bumped first and
+   re-checked after raising the flag, both interlocked, so no wake is
+   lost). Song: SetEvent 11% -> 6% of the main thread; the main thread's
+   total per frame stayed ~1.0 ms (the saving went to the KickOff spin).
+
+5. Related, in the same files: "Unlimited" (flip gate rate 0) presented
+   with interval 0 but without tearing unless VRR was on in fullscreen, so
+   a windowed swap chain was paced by the compositor at the display's rate
+   and "uncapped" read 360 on a 360 Hz display. d3d8_device.c
+   xbox_D3D8SetUnlimited (set at every frame end from the gate, in
+   hle_d3d8.c frame_end_shadow) makes follow_vrr ask for the no-wait,
+   tearing present (D3D11 DXGI_PRESENT_ALLOW_TEARING; Vulkan IMMEDIATE
+   first) whenever the rate is unlimited. DDR, D3D11: a song 1,330-1,535
+   fps, Challenge Mode's mission list ~595 fps, where both read 360 before.
+   Vulkan not tested (this build has no DXC, so no Vulkan).
+
+Not proposed: BUSY_US=50 on Windows. It cut the helper to ~1% of a core
+but the main thread's spin doubled again (0.16 ms).
+
+
+Verification
+------------
+- DDR Ultramix, final configuration (wake on, window 250 by the title):
+  main thread 0.99 ms a frame (from 1.48), KickOff spin 0.06 ms (from
+  0.56), getenv 0 (from 0.32), helper 19.5-24.7% of a core (from ~50%),
+  360 fps, no crash; the Challenge Mode list and Training songs as before.
+- Not tested: other titles, the SDL/POSIX path (host_timer_wait_us_or_event
+  exists there; g_ack_wake is a win32_compat event), D3D11.

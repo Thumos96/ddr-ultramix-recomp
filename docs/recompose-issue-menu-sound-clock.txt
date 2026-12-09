@@ -1,0 +1,54 @@
+DRAFT -- recompose bug report (not yet filed)
+Repository: https://github.com/Joshspeakman/recompose
+=====================================================================
+
+Title:
+  The in-game menu holds the title and the sound output, but not the
+  DirectSound clock: music skips ahead when the menu closes
+
+
+Summary
+-------
+Opening the in-game menu (src/hle/hle_menu.cpp) holds the title at its next
+Swap (host_set_suspended) and pauses the sound output
+(recomp_audio_output_pause). The DirectSound models in hle_dsound.c and
+hle_dsound_stream.c keep running on now_ms() -- the host clock -- so a
+playing buffer's cursor goes on advancing behind the menu. When it closes,
+the cursor has jumped forward by the length of the pause. A title that keeps
+time by its music's cursor jumps with it.
+
+Also: the debug overlay's frame counter (debug_frames) counts the menu's
+redraws of the held frame, so it keeps going up while the title is held.
+
+
+Game
+----
+- Dance Dance Revolution Ultramix (USA), retail, title ID 4B4E0019.
+  DDR's song time is the music stream's play cursor, so after closing the
+  menu mid-song the music and the arrows skip ahead by the time the menu
+  was open.
+
+
+Proposed fix
+------------
+- hle_dsound.c: a sound clock that stops while paused.
+    void    hle_dsound_clock_pause(int on);
+    int64_t hle_dsound_clock_ns(void);
+  The frozen value and the offset are kept as two 64-bit words, written
+  with Interlocked operations; resuming sets the offset before clearing the
+  frozen value, so a reader on another thread never sees the clock go
+  back. now_ms() in hle_dsound.c and hle_dsound_stream.c use it (the
+  lockstep path is unchanged).
+- hle_menu.cpp: hle_dsound_clock_pause(1) beside recomp_audio_output_pause(1)
+  when the menu holds the title, and hle_dsound_clock_pause(0) before
+  resuming. The counter (g_presents) counts only while the title is not
+  held.
+
+
+Verification
+------------
+- Builds; the smoke tests pass.
+- Not verified by script: the test harness can open the menu
+  (RECOMP_MENU_TEST) but not close it. To be checked by hand: open the
+  menu mid-song, wait, close it -- the music should carry on from where it
+  stopped.

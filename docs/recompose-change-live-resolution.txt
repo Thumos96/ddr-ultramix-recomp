@@ -1,0 +1,94 @@
+DRAFT -- recompose feature change (not a bug; not yet offered upstream)
+Repository: https://github.com/Joshspeakman/recompose
+=====================================================================
+
+Title:
+  The in-game menu's Resolution applies at once, without a restart
+
+
+Why
+---
+The resolution scale (RECOMP_RES_SCALE / resolution_scale) was read once:
+it is in the size of the scene target, its depth, and every render target
+a title makes (d3d8_offscreen_scale). Changing it in the menu said
+"(next start)" and asked for a restart.
+
+
+What it changes
+---------------
+1. src/d3d/d3d8_device.c
+   - xbox_D3D8SetResolutionScale(int) / xbox_D3D8GetResolutionScale()
+     (d3d8_xbox.h): the menu asks; nothing changes on the caller's thread.
+   - rescale_apply(), first thing in present_scene: on the drawing thread,
+     between frames, never while an interpolated frame is drawn. Remakes
+     the scene image and the device depth at the new size, moves the
+     surfaces over them (back buffer surfaces, the device's own depth),
+     resets the sampled depth view cache and the interpolation target, sets
+     the offscreen scale, remakes the offscreen targets, then binds the
+     current target, the stage views and the viewport again. If the scene
+     cannot be made, nothing changes and the old scale stays.
+   - CreateRenderTarget / CreateDepthStencilSurface mark their surface
+     own_image.
+   - d3d8_GetDepthSampledView's cache moved to file scope so it can be
+     reset.
+
+2. src/d3d/d3d8_resources.c, d3d8_internal.h
+   - Live lists (swap-remove, slot stored in the object): every surface;
+     textures made with RENDERTARGET or DEPTHSTENCIL usage; cube textures
+     made with RENDERTARGET usage. New trailing fields: D3D8Texture.rt_slot,
+     D3D8CubeTexture.rt_slot, D3D8Surface.live_slot and own_image.
+   - sf_make_views (out of d3d8_surface_create, unchanged behaviour).
+   - d3d8_surfaces_retarget(old, new, host_scale, w, h).
+   - d3d8_resources_rescale(remake): each listed object whose
+     d3d8_offscreen_scale changed gets a new image and sampled view; the
+     replacement view of a replaced texture (d3d8_texreplace.c) is kept.
+     Takes the remake function as an argument so tests/d3d8_smoke still
+     links this file alone.
+
+3. src/d3d/d3d8_rescale.c (new; CMakeLists)
+   - d3d8_rescale_remake(old, w, h): the same image description at a new
+     size. Colour: drawn across per mip level and layer (Load; a whole-
+     factor shrink averages each block, anything else takes the nearest
+     pixel), so the picture a held title is shown with, and a target a
+     title filled once, survive. Depth: cleared to 1, stencil 0. A
+     multisampled colour image is cleared (not readable as a Texture2D).
+
+4. src/d3d/d3d8_display.c/.h
+   - d3d8_display_scale(), d3d8_display_set_scale().
+
+5. src/hle/hle_menu.cpp
+   - Resolution (Display tab) and a preset's resolution_scale call
+     xbox_D3D8SetResolutionScale; no "(next start)", and the resolution
+     no longer counts toward "Restart now".
+
+6. Texture filtering (same change)
+   - xbox_D3D8SetAnisotropy(int) (d3d8_display.c, d3d8_xbox.h) sets the
+     policy's forced anisotropy. Samplers are built from it on every draw
+     and cached by description, so the next draw has it. The menu calls it
+     and drops "(next start)" and the restart count for it.
+   - Post-processing already applied at once (xbox_D3D8SetPostSoften).
+   - A title setting `post_soften_option = 0` (RECOMP_POST_SOFTEN_OPTION)
+     leaves the Post-processing row out, for a title that never draws its
+     screen back over itself (the only thing the pass changes), as
+     frame_interp_option does for Frame interpolation.
+
+7. Output filter (d3d8_display.c, d3d8_xbox.h, hle_menu.cpp)
+   - output_filter / RECOMP_OUTPUT_FILTER: bilinear (default, as before),
+     nearest, bicubic (Catmull-Rom from 9 bilinear fetches) or area
+     (coverage average, one placed bilinear sample). Bicubic and area act
+     when the window is larger than the scene; smaller, the existing box
+     average is used, which is the area average there. Passed in the
+     resolve's spare constant, so no shader rebuild; the next present has
+     a change. xbox_D3D8SetOutputFilter, xbox_D3D8OutputFilterFromName.
+   - Display tab: "Output filter", saved as a title key.
+
+Not changed: the Android menu (android_main.c) still applies the scale at
+start.
+
+
+Tested (DDR Ultramix, Windows, RX 9070 XT)
+------------------------------------------
+See the title repository's CLAUDE.md ("Resolution changes while
+running", 2026-12-07). Vulkan and D3D11, scales 1-4x in both directions,
+in play and with the menu holding the title: correct frames throughout,
+0 failed draws, the held picture kept.

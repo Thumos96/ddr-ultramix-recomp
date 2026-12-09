@@ -1,0 +1,106 @@
+DRAFT -- recompose bug report (not yet filed)
+Repository: https://github.com/Joshspeakman/recompose
+=====================================================================
+
+Title:
+  Guest heap fragments for good over a long session: merged blocks stay
+  in the table as size-0 entries, alignment gaps are not recorded, and a
+  free block a few bytes off alignment is never reused -- DDR Ultramix
+  hangs after ~70 minutes
+
+
+Summary
+-------
+src/kernel/xbox_memory_layout.c's block table (xbox_HeapAlloc /
+xbox_HeapFree) relies on free blocks being adjacent entries so that
+xbox_HeapFree can merge a freed block with the entry on either side
+(end == start). Three things break that, and free space splits into
+pieces that never rejoin:
+
+1. xbox_HeapFree's merge left the absorbed entry in the table, as a free
+   block of size 0 at address 0. The two-neighbour test then fails across
+   it, so the blocks either side never merge again. The table grows about
+   one entry per free.
+2. The bump path recorded the gap alignment skips only for 64 KB
+   alignment. A 4 KB-aligned allocation leaves an unrecorded gap, and the
+   blocks on either side of it are never adjacent.
+3. The reuse loop skipped a free block whose aligned start leaves a head
+   under 64 bytes. A split's remainder starts wherever the block before
+   it ended, often a few bytes off 16, so a large free block there served
+   no 16-byte-aligned request at all.
+
+Once a large request fails, bridge_NtAllocateVirtualMemory clamps the
+reserve to what the heap can give and returns success ("reserve of
+16777216 clamped to 4194304"), and the title runs past the end of it.
+
+
+Environment
+-----------
+- recompose: main at fba4626 plus local changes
+- Host: Windows 11 x64, MSVC (Visual Studio Build Tools 2026)
+
+
+Game
+----
+- Dance Dance Revolution Ultramix (USA), 4B4E0019. A session of menus,
+  Challenge Mode and songs (movies created and destroyed throughout).
+
+
+What the player saw
+-------------------
+After ~68 minutes the game stopped and its sound repeated one buffer.
+The log:
+
+  t~1450 s  xbox_HeapAlloc: out of memory (requested 16777216, used 44785664/50855936)
+            [HEAP] 23233 KB live; 20487 KB free in 1464 blocks, the largest 6469 KB
+            [KERNEL] NtAllocateVirtualMemory: reserve of 16777216 clamped to 4194304
+  ...       (90 more out-of-memory lines)
+  t~4090 s  xbox_HeapAlloc: out of memory (requested 43439783, ...)
+            [ICALL] target 0xC3BFBBB8 is not code -- skipped
+            [KERNEL] DPC routine 0x43424140 not in dispatch  (repeated)
+
+The table ("[HEAP] frees=N matched=N blocks=M") grew with the frees:
+blocks = frees + ~125 throughout (637 at 512 frees, 6,891 at 6,144),
+while the live count stayed ~125.
+
+
+Test
+----
+A temporary churn at start-up (since removed): 50,000 random operations,
+up to 400 live blocks of 16 B..465 KB, alignments 16 / 4 KB / 64 KB,
+then everything freed.
+
+  as on main:            1 request failed; all freed -> 267 entries,
+                         largest free 1.3 MB of 49 MB
+  + merge removes entry
+  + every gap recorded:  all freed -> 4 entries, largest 30 MB; 14,718
+                         requests failed (fix 3 missing, and gaps after a
+                         free top block added adjacent free entries)
+  all of the below:      0 requests failed, bump high-water 37.6 MB
+                         (49.6 before), all freed -> 1 entry, 37.6 MB in
+                         one piece; the game started normally after it
+
+
+Fix
+---
+- xbox_HeapFree: remove the merged entry from the table (memmove, count
+  -1) instead of zeroing it.
+- Bump path: record every alignment gap; when the block before the gap is
+  itself free and adjacent, extend it instead (no two free entries are
+  ever adjacent, which is what the two-neighbour merge needs).
+- Reuse loop: accept any head size (it becomes a free block and merges
+  back later).
+- heap_merge_all(): merge every adjacent free pair, run once before an
+  allocation is refused, then retry -- the net under the above.
+
+Not changed: bridge_NtAllocateVirtualMemory still clamps a reserve the
+heap cannot back and returns success. Returning STATUS_NO_MEMORY (or
+logging it as an error) would make the failure visible at its cause.
+
+
+Verification
+------------
+- The churn above.
+- DDR Ultramix: a 25-minute attract-mode soak after the fix (results in
+  the title repository's CLAUDE.md); the user's 68-minute session itself
+  was not repeated.

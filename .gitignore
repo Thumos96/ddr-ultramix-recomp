@@ -1,0 +1,71 @@
+# Build artifacts
+build/
+out/
+bin/
+*.obj
+*.o
+*.lib
+*.a
+*.exe
+*.dll
+*.pdb
+*.ilk
+*.exp
+
+# CMake
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+Makefile
+
+# Visual Studio
+.vs/
+*.vcxproj
+*.vcxproj.filters
+*.vcxproj.user
+*.sln
+Debug/
+Release/
+x64/
+
+# Generated recompiled code (regenerate from XBE with the recomp pipeline)
+src/recomp/gen/
+
+# Game files (user must provide their own legally-owned copies)
+game/
+*.xbe
+*.iso
+*.xiso
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+Thumbs.db
+.DS_Store
+
+# Build and run logs written beside the project
+*.log
+
+# The disc image: everything in rom/ but its README
+rom/*
+!rom/README.md
+
+# Anything else derived from the game, wherever it lands: frame captures,
+# frame and window dumps, audio captures, pipeline outputs beside an XBE.
+*.d3dcap
+*.bmp
+*.raw
+*_analysis.json
+*_xdk_symbols.json
+
+# Python bytecode (scripts/, recompose/tools/)
+__pycache__/
+*.pyc
+
+# recompose, fetched and patched by scripts/get_recompose.py (build.py)
+/recompose/

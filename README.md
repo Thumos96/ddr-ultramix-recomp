@@ -1,0 +1,166 @@
+# ddr-ultramix-recomp
+
+A static recompilation of the Xbox game *Dance Dance Revolution Ultramix* (USA, title ID
+`4B4E0019`) to native code, built on
+[recompose](https://github.com/Joshspeakman/recompose). This repository holds what is
+specific to this game: its steering files, its hook sources, its notes, and
+[patches/recompose-ddr.patch](patches/recompose-ddr.patch), the changes made to recompose
+for this game. recompose itself is not in the repository: the build fetches it into
+`recompose/` the first time, at a fixed version, with the libraries it uses, and applies
+the patch. The repository contains no game code or data: you build the game from your
+own disc.
+
+## Installation
+
+Windows 10 or 11 (64-bit) is what this is built and tested on. Linux has a build script
+but is untested.
+
+### 1. Install the tools
+
+- **Visual Studio 2022 or newer**, or its free **Build Tools**, with the workload
+  "Desktop development with C++". It includes CMake, which the build finds by itself.
+- **Python 3.10 or newer** from [python.org](https://www.python.org/), then the
+  disassembler the recompiler uses:
+
+  ```
+  py -3 -m pip install capstone
+  ```
+
+- **Git** ([Git for Windows](https://git-scm.com/download/win) on Windows), to get this
+  repository and, during the first build, recompose.
+
+### 2. Get the source
+
+```
+git clone https://github.com/Thumos96/ddr-ultramix-recomp
+```
+
+Keep the folder's path short (under 90 characters, such as `C:\ddr-ultramix-recomp`):
+a deeper folder takes the build's own files past Windows' 260-character path limit.
+
+### 3. Add your disc image
+
+Put your own disc image in `rom/` as `rom/game.iso` (see [rom/README.md](rom/README.md)).
+The build checks that it is the right disc and region before using it.
+
+### 4. Build
+
+Double-click `build-desktop.cmd` (Windows), or run `sh build-desktop.sh` (Linux). Both
+run `scripts/build.py`, which extracts the disc, recompiles the game to C and compiles
+it. It takes a few minutes. When it asks whether to download DXC, see step 6.
+
+The first build also downloads recompose (about 50 MB) from its GitHub repository into
+`recompose/`, with the libraries it builds with (SDL, the Vulkan headers and others),
+and applies this game's patch to it. That needs an internet connection once; later
+builds use the copy that is there. When a newer version of this repository changes the
+patch, the next build applies the new one by itself. To fetch recompose without
+building, run `py -3 scripts/get_recompose.py`.
+
+The program is `build\Release\ddr_ultramix_recomp.exe`. It finds the game in `game/`
+beside the project.
+
+### 5. Play: the launcher
+
+Double-click **`launch-desktop.cmd`** (Windows), or run `sh launch-desktop.sh` (Linux;
+needs Python's Tk, `python3-tk` on Debian and Ubuntu). It shows whether the game is
+built, where its files are and how many downloadable song packs are installed, and has
+buttons to **Play**, **Install downloadable songs** and **Build** (again). You can also
+start `build\Release\ddr_ultramix_recomp.exe` directly.
+
+**The first start** shows a welcome over the game with two presets, **Original Game**
+(as on the console) and **Modern PC**, or keeps your current settings. Press **Esc** or
+**F1** at any time for the options menu, where every setting can be changed later.
+
+If the program cannot find the game's files (when it has been moved away from this
+folder, for example), it first asks where they are:
+- **Choose a disc image...**: your `.iso`. It is checked, and its files are copied into a
+  `game` folder beside the program (a little over 1 GB).
+- **Choose a game folder...**: a folder that already has them (the one with
+  `default.xbe`, or the folder above it). It is checked and remembered (`game_dir` in the
+  settings file), and used where it is.
+
+### 6. The Vulkan renderer (optional): Microsoft's DXC
+
+The game draws with **Direct3D 11** out of the box. The **Vulkan** renderer also needs
+Microsoft's DXC shader compiler, which is not in this repository (it is Microsoft's,
+under its own licences, and 74 MB unpacked).
+
+**Automatically.** When DXC is missing, `build-desktop.cmd` asks:
+
+```
+Download DXC? [Y/n]
+```
+
+Answer **Y** and it downloads the official release from Microsoft's GitHub page
+(32.5 MB), refuses it unless its SHA-256 checksum matches, unpacks it into
+`recompose/third_party/dxc` and builds the Vulkan renderer too. To do the same on its
+own, then build again:
+
+```
+py -3 scripts\get_dxc.py
+```
+
+`scripts/build.py --vulkan` fetches it without asking; `--no-vulkan` never asks.
+
+**By hand (Windows).**
+1. Download `dxc_2026_11_26.zip` from DXC's release page,
+   [v1.10.2611](https://github.com/microsoft/DirectXShaderCompiler/releases/tag/v1.10.2611).
+2. Either let the script check and unpack it:
+
+   ```
+   py -3 scripts\get_dxc.py --zip "C:\path\to\dxc_2026_11_26.zip"
+   ```
+
+   or unzip it yourself into `recompose\third_party\dxc`, so that these two files exist:
+
+   ```
+   recompose\third_party\dxc\inc\dxcapi.h
+   recompose\third_party\dxc\bin\x64\dxcompiler.dll
+   ```
+
+3. Build again (`build-desktop.cmd`). It sees DXC and builds the Vulkan renderer, and
+   copies `dxcompiler.dll` beside the program.
+
+The release this was tested with is v1.10.2611: `dxc_2026_11_26.zip`, 32,522,444 bytes,
+SHA-256 `c3a3a2ae487b80907671eb2b141749a875fe316f50de228d1bf20eb96374f113`. The script
+accepts only that file; a newer release unzipped by hand should also work, but is
+untested.
+
+**By hand (Linux).** `python3 scripts/get_dxc.py` runs
+`recompose/tools/linux/fetch_dxc.sh`, which unpacks Microsoft's Linux release
+(`linux_dxc_*.tar.gz` from the same release page) into `recompose/third_party/dxc`
+(`include/dxc/`, `lib/`). A Vulkan SDK with `VULKAN_SDK` set also works.
+
+Then choose **Vulkan** as the renderer in the game's options menu (or set
+`renderer = vulkan` in its settings file, `%APPDATA%/xboxrecomp/titles/4B4E0019.conf` on
+Windows). A build without the Vulkan renderer says so
+and uses Direct3D 11.
+
+### 7. Downloadable songs (optional)
+
+If you have the "DDRU1 & DSU1 DLC Installer" disc image, press **Install downloadable
+songs** in the launcher (or double-click `scripts/install_dlc.pyw`), choose the disc
+image and press **Install**. The songs are in the game from its next start.
+[rom/README.md](rom/README.md) has the details.
+
+## Legal
+
+This project contains no part of the game. You need your own copy of the disc to build
+it. Never commit or share game images or anything extracted from them: `rom/`, `game/`
+and `build/` are ignored by git for that reason.
+
+## Licenses
+
+- **This repository** is under the GNU General Public License, version 3 (GPL-3.0):
+  see [LICENSE](LICENSE). That includes its patch to recompose,
+  `patches/recompose-ddr.patch`.
+- **recompose** is also under GPL-3.0. Once fetched, see `recompose/LICENSE` and, for
+  the code and libraries it includes, `recompose/NOTICE`.
+- The third-party libraries the build fetches into `recompose/third_party/` keep their
+  own licences, in their folders: SDL (zlib), Vulkan-Headers (Apache-2.0 / MIT), volk
+  (MIT), VulkanMemoryAllocator (MIT), XbSymbolDatabase (MIT), libsamplerate
+  (BSD-2-Clause), miniupnp (BSD-3-Clause), Dear ImGui (MIT) and stb (MIT / public
+  domain).
+- **DXC** is not included. When fetched it is Microsoft's, under the licences that come
+  with it (`LICENSE-MS.txt`, `LICENSE-LLVM.txt`, `LICENCE-MIT.txt` in
+  `recompose/third_party/dxc`).

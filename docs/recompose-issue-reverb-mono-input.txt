@@ -1,0 +1,83 @@
+DRAFT -- recompose bug report (not yet filed)
+Repository: https://github.com/Joshspeakman/recompose
+=====================================================================
+
+Title:
+  XAudio2 I3DL2 reverb with a mono input goes to infinity: the whole mix
+  turns to NaN (DDR Ultramix, TS2)
+
+
+Summary
+-------
+src/hle/audio_output_xaudio2.cpp makeReverb() creates the room's submix
+voice with one input channel first (ins = 1), falling back to two only if
+that fails. With a stereo mastering voice the mono-input voice is created
+without an error (release XAudio2 2.9), but its output becomes infinite
+within the first second of a title describing a room, and from there the
+whole mix is NaN: the limiter sits at full scale and the player hears a
+steady buzz. The file's own comment records the same failure for TS2, and
+titles have worked round it with RECOMP_AUDIO_REVERB=0, losing the reverb.
+
+With a stereo input (ins = 2) the reverb runs normally.
+
+
+Environment
+-----------
+- recompose: main at fba4626, plus local changes
+- Host: Windows 11 x64, MSVC (Visual Studio Build Tools 2026), XAudio2 2.9,
+  stereo output device (48 kHz)
+
+
+Game
+----
+- Dance Dance Revolution Ultramix (USA), retail, title ID 4B4E0019.
+  Its Options > Sound Options screen has an EFFECT switch and REVERB
+  presets (Warehouse, Concert Hall, Colosseum, Cave, Hangar, Submarine,
+  Outer Space); choosing one describes an I3DL2 room, e.g. room -1000,
+  room HF -1500, decay 3.4 s, HF ratio 0.15, reflections -602 at 0.15 s,
+  reverb 58 at 0.03 s, diffusion 50, density 50, HF reference 8000.
+
+
+Steps to reproduce
+------------------
+RECOMP_AUDIO_REVERB=1 RECOMP_AUDIO_METER=1, a reverb preset chosen in the
+game's options, then any song:
+  [audio-output] reverb: made for the title's room (mono send)
+  [audio-output] master peak inf dBFS; 320 of 321 readings at or past full scale
+  ... every 5 s report the same.
+
+
+Diagnosis
+---------
+Variants tried, same room, same run otherwise (a temporary volume meter
+after the reverb in its effect chain reading its own output):
+  - mono input, ReverbConvertI3DL2ToNative default (7.1 on): inf
+  - mono input, 7.1 off: inf
+  - stereo input, 7.1 on: finite; master -5..-10 dBFS, reverb output
+    -20..-23 dBFS while music plays
+  - stereo input, 7.1 off: finite, the same
+So the input channel count decides it; the parameter conversion does not.
+Mono to a 5.1 master was not tried.
+
+
+Proposed fix
+------------
+makeReverb(): create the room's submix with two inputs only. The sends
+already handle reverb_inputs = 2 (addReverbSend, applyMix, the APU stream's
+wet matrix).
+
+-    for (uint32_t ins = 1; ins <= 2 && !reverb_voice; ++ins) {
++    for (uint32_t ins = 2; ins <= 2 && !reverb_voice; ++ins) {
+
+(with a comment saying why), and reverb_inputs' comment updated. Titles
+that set RECOMP_AUDIO_REVERB=0 for this reason can drop it; DDR Ultramix
+does.
+
+
+Verification (D3D11, Windows, stereo output)
+--------------------------------------------
+- Two runs with the game's own room and reverb on by default:
+  "reverb: made for the title's room (stereo send)", every meter reading
+  finite (-5..-10 dBFS with music, -120 in silence).
+- bindings_smoke, config_smoke, d3d8_smoke and d3d8_states_smoke pass.
+- Not tested: a 5.1 device, the SDL backend (no reverb there), TS2.

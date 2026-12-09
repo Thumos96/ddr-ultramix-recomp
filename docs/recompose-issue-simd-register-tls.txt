@@ -1,0 +1,77 @@
+DRAFT -- recompose report (performance; not yet filed)
+Repository: https://github.com/Joshspeakman/recompose
+=====================================================================
+
+Title:
+  Lifted MMX/SSE code runs ~40x slower than the same loop native: every
+  emulated instruction goes through thread-local mm/xmm globals
+
+
+Summary
+-------
+Generated code names the guest's MMX and XMM registers through
+recomp_types_simd.h:
+
+    extern RECOMP_TLS RecompMmx g_mm0, ... g_mm7;
+    #define mm0 g_mm0   ...   #define xmm7 g_xmm7
+
+and each instruction is a helper over a union (MMX_PADDW is a 4-lane
+loop, MMX_PMADDWD two scalar multiply-adds, ...). Every instruction reads
+its operands from and writes its result to thread-local storage, so the
+compiler cannot keep a value in a register across two instructions, and
+a TLS access is itself several instructions on Windows. A SIMD-heavy
+routine pays that on every instruction.
+
+
+Measurement
+-----------
+DDR Ultramix (4B4E0019), the XMV library's picture-to-texture conversion
+(YUV 4:2:0 to A8R8G8B8, sub_000D4C8E with its per-macroblock
+sub_000D4A8F: ~100 MMX/SSE instructions per 8 pixels). Challenge Mode's
+mission list at 360 fps, RECOMP_SAMPLE=250, same run length:
+
+  lifted:  322 samples inclusive (40% of the movie decoder's time)
+  native:    8 samples (the same arithmetic written with SSE2
+             intrinsics, title-side; every pixel identical to the lifted
+             result over 3,600 pictures, RECOMP_XMV_CHECK=1)
+
+The screen went from ~319 to ~346 fps at a 360 cap (595 -> 650 uncapped)
+from that one routine.
+
+Then the suggestion below, tried title-side on six leaf functions of the
+same decoder (IDCT sub_000D6DF2, loop filters sub_000D7AFE/sub_000D7CCC,
+sub_000D88CC, sub_000D86CD, sub_000D7A79; ~1,100 MMX instructions): a
+build-time script copies each lifted body unchanged and only caches the
+registers in locals (loaded at entry, stored at the return;
+DDR's scripts/gen_xmv_fast.py). The decode (sub_000D691A inclusive) went
+from 456 to 272 samples, the whole decoder from 809 (all lifted) to 280,
+and the screen holds 360 fps at a 360 cap (690-760 uncapped). The decoded
+pictures are the same: an FNV hash of each picture's planes, 1,621 in a
+row, identical with and without the copies. The rest of the decoder (IDCT sub_000D6DF2, loop
+filters sub_000D7AFE/sub_000D7CCC, motion compensation, ~1,100 MMX
+instructions) is still lifted and is now the largest cost on that screen
+(~11% of the main thread).
+
+
+Suggestion
+----------
+Within a generated function, keep the SIMD registers in locals:
+
+    RecompMmx l_mm0 = g_mm0, ...;          /* at entry */
+    ...instructions on l_mm*...
+    g_mm0 = l_mm0; ...                     /* before every call, return,
+                                              indirect jump, and any point
+                                              the guest lock can be handed
+                                              over (the back-edge check) */
+
+and reload after each call. Only registers the function touches need it,
+which the lifter knows. With locals the helpers inline to register code;
+the helpers themselves could then also use SSE2 intrinsics on the low 64
+bits (_mm_madd_epi16 for pmaddwd, etc.) instead of lane loops.
+
+The same applies to the general-purpose registers if they are TLS too
+(not measured here).
+
+Not done: this changes every generated function and the guest lock's
+handover contract, so it is reported, not changed. A title can work round
+a hot routine with a native replacement (DDR Ultramix's src/xmv_native.c).

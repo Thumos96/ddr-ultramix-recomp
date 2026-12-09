@@ -1,0 +1,162 @@
+DRAFT -- recompose bug report (not yet filed)
+Repository: https://github.com/Joshspeakman/recompose
+=====================================================================
+
+Title:
+  Screen-space quad with w = 0 is clipped after a 1/w in the title's
+  vertex program: whole frame black (Dance Dance Revolution Ultramix)
+
+
+Summary
+-------
+A screen-space ("2D") draw whose vertices have w = 0 is lost when the
+title's own vertex program takes the reciprocal of w and passes it through
+to oPos.w. oPos.w is then +inf. The generated HLSL's screen-space undo
+(d3d8_vsh.c, "Undo the Xbox screen-space transform") handles oPos.w == 0
+but not +-inf, so `oPos.xyz *= oPos.w` makes the position inf/NaN and the
+host clips the primitive.
+
+Dance Dance Revolution Ultramix renders each frame into an offscreen
+640x480 LIN_A8R8G8B8 target and then copies it to the back buffer with one
+such full-screen quad. That quad is lost, so the window stays at the
+back buffer's black clear for the whole run, although the game itself runs
+and renders normally.
+
+
+Environment
+-----------
+- recompose: main at 2dd6026 ("RECOMP_PRESENT_DUMP: say that a dump skews
+  timing")
+- Host: Windows 11 x64, Visual Studio Build Tools 2026 (MSVC), CMake 4.2
+- Renderer: D3D11 (default on Windows), shadow mode (default)
+- Not tested: Vulkan, Metal / MoltenVK. They use the same generated
+  HLSL, so they are probably affected the same way.
+
+
+Game
+----
+- Dance Dance Revolution Ultramix (USA), retail
+- Title ID 4B4E0019, XDK 5659 for every linked library
+- Lifted with scripts/recompile.py (--game-only). XDK symbols from
+  tools.xdk_symbols. Four seeds from tools.seed_from_log (unrelated to this
+  bug: the screen was black before and after them).
+- Tested with a copy of the game I own. No game files, captures or frame
+  dumps are attached, because they contain game content.
+
+
+Symptoms
+--------
+- The window is black for the whole run. There is no crash, and the run is
+  still going when scripts/run_and_report.py stops it after 40 s.
+- The renderer is clearly busy: about 2,080 swaps and 74,000 draws in 40 s,
+  with no skipped or failed draws reported by [HLE-D3D8] shadow.
+- RECOMP_PRESENT_DUMP and RECOMP_HLE_D3D8_DUMP frames are both pure black
+  (every pixel 0,0,0).
+
+
+Steps to reproduce
+------------------
+1. Lift and build the title as usual (templates/new-game project).
+2. Run it with a capture armed:
+     RECOMP_D3D8_CAPTURE=c.d3dcap RECOMP_D3D8_CAPTURE_SWAP=1500
+3. d3d8_replay c.d3dcap --out rep_
+   The image is pure black.
+4. d3d8_replay c.d3dcap --list-draws
+   The frame has 108 draws. Render targets go to the title's own 640x480
+   textures. "[target after 107 draws] texture 0" switches to the back
+   buffer, and draw 107 is the only draw after it.
+5. d3d8_replay c.d3dcap --draws 107 --dump-target
+   ...shows the complete game frame in the offscreen target (93% of
+   pixels non-black). Only draw 107, the copy, is missing.
+
+
+Diagnosis
+---------
+Draw 107 (RECOMP_REPLAY_VERTEX_ALL=1):
+  - up, prim 5 (triangle strip) x2, stride 256, vs 0x1000B, ps 0
+  - stage 0: the offscreen target (640x480, f12 = LIN_A8R8G8B8)
+  - v0 (position) = (0,0,0,0) (0,480,0,0) (640,0,0,0) (640,480,0,0)
+    i.e. w = 0 at every vertex
+  - v9 (texcoord) = texel coordinates 0..640, 0..480
+
+The program (12 instructions, hash 0xF309E30B, RECOMP_D3D8_VS_DUMP=1)
+begins:
+    R1 = v0
+    R1.w = 1.0 / R1.w      (ILU reciprocal; generated as `1.0 / R1.w`)
+    R2 = R1 * c[0]
+    oPos = R2 + c[1]
+so oPos.w = 1/0 = +inf.
+
+The generated undo then does:
+    float xboxW = oPos.w;            // inf
+    oPos -= xboxScreenspaceOffset;   // w stays inf (offset.w = 0)
+    oPos /= xboxScreenspaceScale;    // w stays inf (scale.w = 1)
+    if (oPos.w == 0) { ... }         // not taken
+    oPos.xyz *= oPos.w;              // x, y, z -> inf / NaN
+and the quad is clipped. The black screen fits a quad that is never
+rasterised rather than one drawn black: replaying with
+RECOMP_REPLAY_STATE=27=0 (alpha blending off) or
+RECOMP_REPLAY_STATE=60=0xFFFFFFFF (texture factor opaque) changes nothing.
+
+The NV2A evidently draws this quad, since the game shows its picture on
+real hardware: for a screen-space program, x and y are used as they are.
+This is the same case as the existing w = 0 branch ("a 2D program that
+leaves w unset ... is drawn with w = 1"), reached through a reciprocal.
+
+
+Proposed fix
+------------
+Treat a non-finite oPos.w as 0 before the undo, so the existing w = 0
+branch handles it. That includes the W-buffer depth (xboxW), which would
+otherwise be inf as well. This is generic, with no title-specific code.
+
+diff --git a/src/d3d/d3d8_vsh.c b/src/d3d/d3d8_vsh.c
+--- a/src/d3d/d3d8_vsh.c
++++ b/src/d3d/d3d8_vsh.c
+@@ -994,10 +994,21 @@ int d3d8_vsh_generate_hlsl(const NV2AVshProgram *program,
+      * triangle -- three vertices at z = 0 under a projection with w = z --
+      * filled the screen's top-right quarter from the centre outwards, one
+      * flat colour. Such a vertex is now dropped (all zero), so a triangle of
+-     * them has no area. */
++     * them has no area.
++     *
++     * w = +-inf is the same 2D draw: a program that takes 1/w of a vertex
++     * submitted with w = 0 (RCP, unclamped) and passes it through as oPos.w.
++     * The NV2A draws it, since a screen-space program's x and y are used as
++     * they are; here oPos.xyz *= w made the position inf/NaN and the host
++     * clipped it. DDR Ultramix composites its whole frame from an offscreen
++     * target with such a quad (w = 0 at every vertex, R1.w = 1/v0.w), and
++     * the screen stayed black. So it is taken as w = 0, before W-buffer depth
++     * reads it as well. */
+     sb_append(&sb,
+         "    /* Undo the Xbox screen-space transform */\n"
+         "    if (xboxScreenspaceEnable.x != 0) {\n"
++        "        if (isinf(oPos.w))\n"
++        "            oPos.w = 0;                  /* 1/w of w = 0: as w = 0 */\n"
+         "        float xboxW = oPos.w;\n"
+         "        oPos -= xboxScreenspaceOffset;\n"
+         "        oPos /= xboxScreenspaceScale;\n"
+
+
+Verification (D3D11, Windows)
+-----------------------------
+- The capture above now replays to the full frame (93% non-black).
+- In a 40 s live run with RECOMP_PRESENT_DUMP, the window shows the
+  publisher logo, the title screen and the attract-mode gameplay. There
+  is no crash, and the counters are the same as before the change.
+- These tests pass, built out of tree: nv2a_vsh, nv2a_vsh_hlsl,
+  d3d8_capture, d3d8_final_default. The full ctest suite was not run.
+- The shader cache is keyed by the full HLSL text, so existing caches
+  cannot serve the old shader.
+
+
+Open questions for maintainers
+------------------------------
+- Vulkan (DXC) and Metal (SPIR-V -> MSL) were not tested. isinf() is plain
+  HLSL and should be fine under DXC.
+- Should a NaN w get the same treatment? It did not occur here, so it is
+  left out.
+- Through-the-eye vertices go through RCC, which clamps to about 1.8e19
+  rather than giving inf, so they should still reach the existing
+  |x|,|y| > 1e4 drop. I have not checked a title that exercises that path
+  with this change.

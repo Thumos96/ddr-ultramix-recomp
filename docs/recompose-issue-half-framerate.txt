@@ -1,0 +1,178 @@
+DRAFT -- recompose bug report (not yet filed)
+Repository: https://github.com/Joshspeakman/recompose
+=====================================================================
+
+Title:
+  Shadow mode loses one of the two frame buffers after GetBackBuffer2:
+  every other frame is drawn into a render texture, the window shows
+  30 fps (Dance Dance Revolution Ultramix)
+
+
+Summary
+-------
+shadow_set_render_target (src/hle/hle_d3d8.c) treats a render target as
+the screen when it is the surface on record as the back buffer
+(g_backbuffer_va), or when its memory is a known frame buffer
+(is_swap_data). The XDK's Swap flips which frame buffer the back-buffer
+surface points at, but the frame buffers are recorded only at CreateDevice
+and when GetBackBuffer2 returns a surface (note_swap_surface).
+
+When a title calls GetBackBuffer2 and gets the XDK's other surface object,
+g_backbuffer_va moves to that object. A title that keeps drawing to the
+surface CreateDevice set is then recognised only by its memory, and only
+the frame buffer that the returned surface held at that moment has been
+recorded. If that was the one CreateDevice already recorded, the second
+frame buffer is never recorded: every other frame's render target falls
+through to hle_d3d8_render_surface (a host render texture keyed by its
+memory), and the window shows the previous frame again. That continues
+until the title is restarted.
+
+
+Environment
+-----------
+- recompose: main at fba4626 ("Push-buffer walk: a program reloaded after
+  its start is handed on again"), plus unrelated local changes (in-game
+  menu, frame pacing, audio)
+- Host: Windows 11 x64, Visual Studio Build Tools 2026 (MSVC), CMake 4.2
+- Renderer: D3D11 and Vulkan, shadow mode (default). The player saw it on
+  both; it was reproduced and traced on D3D11. Both use the same render
+  target classification, so the renderer does not matter.
+
+
+Game
+----
+- Dance Dance Revolution Ultramix (USA), retail
+- Title ID 4B4E0019, XDK 5659
+- Tested with a copy of the game I own. No game files, captures or frame
+  dumps are attached, because they contain game content.
+
+
+Symptoms
+--------
+- After the first song (or another screen change), the whole game is shown
+  at 30 fps: menus and songs alike. Only a restart clears it.
+- It does not happen in every session: 5 of 13 scripted fullscreen runs.
+- The title itself runs at full rate the whole time: RECOMP_FPS reports
+  60 swaps a second with one vblank per frame, the play screen's update
+  runs once between every two draws, and the vertex data the title sends
+  differs on every frame.
+- An on-screen frame counter drawn at present time changes on every
+  present, but the game image under it repeats exactly on every second
+  present (RECOMP_PRESENT_DUMP: consecutive dumps differ by 0 pixels).
+
+
+Steps to reproduce
+------------------
+1. Lift and build the title as usual.
+2. Run it fullscreen, play a song, leave it (hold Start), and start a
+   second one. Scripted:
+     RECOMP_FULLSCREEN=1
+     RECOMP_INPUT_SEQ=14000:start,19000:down,19500:down,20000:down,
+       20500:down,21500:a,25500:a,29500:a,42000:start:2500,50000:a,
+       54000:a,58000:a,62000:a
+     RECOMP_PRESENT_DUMP=f RECOMP_PRESENT_DUMP_AFTER_MS=72000
+     RECOMP_PRESENT_DUMP_EVERY_MS=1 RECOMP_PRESENT_DUMP_MAX=6
+     RECOMP_HLE_D3D8_TRACE_SWAPS=4300-4303
+3. In a bad run, every other dump repeats the one before it, and the trace
+   shows the classification alternating (excerpt):
+     [TRACE swap 4300] (after 77 draws) SetRenderTarget 0x0010EAA4
+         data 0x00184000 parent 0x00000000 640x480 zs 0x00000000
+         -> back buffer
+     [TRACE swap 4300] Swap flags 0x0 (back buffer 0x0010EABC
+         data 0x002B0000)
+     [TRACE swap 4301] (after 76 draws) SetRenderTarget 0x0010EAA4
+         data 0x002B0000 parent 0x00000000 640x480 zs 0x00000000
+         -> render target texture
+     [TRACE swap 4301] Swap flags 0x0 (back buffer 0x0010EABC
+         data 0x00184000)
+
+
+Diagnosis
+---------
+How the title draws a frame (from the trace):
+  - SetRenderTarget to a 640x480 LIN_A8R8G8B8 texture surface (parent
+    0x00FF0FD0, memory 0x00508000), Clear, ~75 draws.
+  - SetRenderTarget to 0x0010EAA4, the surface CreateDevice set, and one
+    full-screen quad that samples the texture.
+  - Swap.
+0x0010EAA4's memory alternates between the two frame buffers, 0x00184000
+and 0x002B0000, because the XDK's Swap flips it.
+
+At start, g_backbuffer_va is 0x0010EAA4 (from CreateDevice), so the
+"g_backbuffer_va == rt" branch takes it as the screen whatever its memory
+is. Swap data holds 0x00184000 (CreateDevice's).
+
+Some time after its first song the title calls GetBackBuffer2, which
+returns 0x0010EABC, the XDK's other surface object. g_backbuffer_va moves
+there, and note_swap_surface records 0x0010EABC's memory at that moment.
+From then on 0x0010EAA4 is the screen only through is_swap_data:
+  - if 0x0010EABC held 0x002B0000 at that call, both frame buffers are
+    known and nothing changes;
+  - if it held 0x00184000, which was already known, 0x002B0000 is never
+    recorded. 0x0010EAA4 with memory 0x002B0000 is then parentless, not
+    g_backbuffer_va and not swap data, so it goes to
+    hle_d3d8_render_surface: the frame's copy lands in a host texture
+    nothing presents, and the scene target still holds the previous frame.
+
+That is a coin flip on the frame parity at the GetBackBuffer2 call, which
+fits the bug appearing in some sessions only and lasting until a restart.
+The render target texture that shows up in the trace for 0x0010EAA4 is
+also why [HLE-D3D8] shadow reports "0 to a scratch target": nothing is
+refused, it is just filed as the wrong kind.
+
+
+Proposed fix
+------------
+Record the back buffer's memory as swap data at every Swap (and at
+Present, for titles without a Swap of their own). Since the XDK flips the
+memory every Swap, both frame buffers are known within two frames,
+whatever GetBackBuffer2 returned. Generic, with no title-specific code;
+note_swap_surface already ignores memory it has seen, so the cost is a
+loop over at most four entries per frame.
+
+diff --git a/src/hle/hle_d3d8.c b/src/hle/hle_d3d8.c
+--- a/src/hle/hle_d3d8.c
++++ b/src/hle/hle_d3d8.c
+@@ HLE_EXPORT(D3DDevice_Swap)
+     /* Counted before anything else here runs, so RECOMP_FPS means the same
+      * thing whatever is switched on below. */
+     xbox_FpsCountSwap();
++    /* The back buffer's memory is swap data, noted every Swap. The XDK's
++     * Swap flips which frame buffer the back-buffer surface points at, so
++     * within two frames both are known, whatever GetBackBuffer2 returned
++     * before. [... DDR Ultramix as above ...] */
++    if (g_backbuffer_va)
++        note_swap_surface(g_backbuffer_va);
+     if (g_backbuffer_va)
+         note_framebuffer_phys(HLE_MEM32(g_backbuffer_va + 4));
+@@ HLE_EXPORT(D3DDevice_Present)
+     xbox_FpsCountSwap();
++    if (g_backbuffer_va)
++        note_swap_surface(g_backbuffer_va);   /* both frame buffers: see Swap */
+     if (g_backbuffer_va)
+         note_framebuffer_phys(HLE_MEM32(g_backbuffer_va + 4));
+
+
+Verification (D3D11, Windows)
+-----------------------------
+- Before: 5 of 13 scripted fullscreen two-song runs showed the repeat
+  (every other RECOMP_PRESENT_DUMP identical).
+- After: 7 of 7 runs show a new picture on every present. In every one of
+  them g_backbuffer_va had moved to 0x0010EABC (the condition behind the
+  bug), and the trace classifies 0x0010EAA4 as "back buffer" with both
+  0x00184000 and 0x002B0000. RECOMP_FPS: 59.8-60.0 fps, no other change.
+- No test in the suite covers this path; the ctest suite was not run.
+
+
+Open questions for maintainers
+------------------------------
+- Swap data keeps the first four memory addresses it sees (SWAP_SURFACES)
+  and never replaces them. A title that changes display mode several times
+  gets new frame buffers each time (the comment on FRAMEBUFFER_SLOTS
+  mentions Max Payne with four by its first level). With every Swap now
+  recording, the four slots can fill sooner. Keeping the most recent ones,
+  as FRAMEBUFFER_SLOTS does, may be safer.
+- Should GetBackBuffer2 move g_backbuffer_va at all, or should the set of
+  back-buffer surface objects grow instead? Either would also have avoided
+  this; recording the memory at Swap seemed the smallest change.
+- Vulkan and Metal were not traced, but the classification is shared.

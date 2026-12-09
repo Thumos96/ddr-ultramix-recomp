@@ -1,0 +1,114 @@
+DRAFT -- recompose bug report (not yet filed)
+Repository: https://github.com/Joshspeakman/recompose
+=====================================================================
+
+Title:
+  Float-depth shadow maps (F16 / F24S8) are never written, and the polygon
+  offset is not applied: shadowed models drawn dark (DDR Ultramix)
+
+
+Summary
+-------
+Three gaps in shadow-map support, all generic:
+
+1. src/hle/hle_d3d8.c, is_depth_format() lists D24S8 and D16 (and their
+   LIN_ forms) but not the float depth formats F24S8 (0x2B/0x2F) and F16
+   (0x2D/0x31). A shadow pass whose depth surface belongs to an F16 texture
+   is therefore not routed into that texture (depth_texture_surface); it
+   gets a scratch depth, and the texture the next pass samples stays 0.
+2. src/d3d/d3d8_combiners.c sets shadow_max (the depth format's top, which
+   scales the host's 0..1 texel back to the title's units) only for D24S8
+   and D16. For the float formats it is 1, so the texel is compared at
+   1/512 (F16) of the title's r/q.
+3. The Xbox polygon offset (SOLIDOFFSETENABLE, POLYGONOFFSETZSLOPESCALE,
+   POLYGONOFFSETZOFFSET; render states 81, 77, 78) is stored by
+   hle_d3d8_state_store_simple but never reaches the host. The RHI already
+   has depth_bias / slope_scaled_depth_bias; nothing sets them. A shadow
+   pass that relies on the offset stores depth exactly where the next pass
+   compares it, and the test comes out as noise (shadow acne).
+
+
+Environment
+-----------
+- recompose: main at fba4626, plus local changes (see the half-frame-rate
+  report)
+- Host: Windows 11 x64, MSVC (Visual Studio Build Tools 2026), CMake 4.2
+- Renderer: D3D11 (the code paths are shared with Vulkan; not tested there)
+
+
+Game
+----
+- Dance Dance Revolution Ultramix (USA), retail, title ID 4B4E0019,
+  XDK 5659. Tested with my own copy; no game content attached.
+
+
+Symptoms
+--------
+The dancers are much darker than on the console or in xemu, with stripes
+of light across the face and hair.
+
+
+Diagnosis
+---------
+A capture (RECOMP_D3D8_CAPTURE) of an attract-mode frame shows each dancer
+drawn in three passes:
+  - draw 4: the model into a 1024x1024 LIN_F16 texture's depth (colour
+    writes off), viewport 1024x1024, Z scale 511.938 (c0.z)
+  - draw 5: the model to the screen, stage 0 its texture, stage 1 a
+    128x32 ramp, stage 2 the F16 map, SHADOWFUNC 5 (GREATER)
+  - draw 6: the outline (front faces culled)
+
+RECOMP_D3D8_SHADOW_VIEW on the live game:
+  - 1 (stored depth): 0 over the whole model -- the map was never written
+    (gap 1)
+  - 2 (reference r/q over shadow_max): ~0.85 once shadow_max is 511.9375,
+    i.e. the reference is in F16 units (gap 2)
+  - 5 (filtered test): 0 everywhere -> the whole model in shadow.
+After gaps 1 and 2 are fixed, view 5 is ~0.5 noise over lit surfaces:
+the title sets SOLIDOFFSETENABLE = 1, slope 1.7, offset 0.4 for the
+shadow pass, and without it the comparison is decided by rounding
+(gap 3).
+
+
+Proposed fix
+------------
+1. hle_d3d8.c is_depth_format(): add 0x2B, 0x2F, 0x2D, 0x31. The host
+   already holds F16 textures as D16 and F24S8 as D24S8
+   (d3d8_resources.c), which render as depth and sample.
+2. d3d8_combiners.c shadow_max: F16 / LIN_F16 -> 511.9375, F24S8 /
+   LIN_F24S8 -> 1.0e30, the same tops xbox_depth_z_scale() in hle_d3d8.c
+   uses to scale the shadow pass.
+3. The polygon offset as a depth bias:
+   - d3d8_xbox.h: two host states in the free 172-197 range,
+     D3DRS_DEPTHBIASSLOPE (190) and D3DRS_DEPTHBIASFRACTION (191), floats
+     as bits.
+   - hle_d3d8_state.c hle_d3d8_shadow_apply_states(): when state 81 is set,
+     forward 77 as the slope and 78 / Z scale (hle_d3d8_z_scale(), a new
+     accessor) as the constant's fraction of the depth range; 0 when off.
+   - d3d8_states.c update_rasterizer_state(): slope_scaled_depth_bias =
+     slope; depth_bias = fraction * (2^bits - 1) for the bound depth's bits
+     (16 or 24; ~2^23 for float D32), which d3d8_device.c passes on through
+     d3d8_states_set_depth_bits() whenever its depth surface changes (so
+     the states smoke test still links without the device). The
+     rasterizer-state hash includes the three.
+
+
+Verification (D3D11, Windows)
+-----------------------------
+- RECOMP_D3D8_SHADOW_VIEW=1 now shows the stored depth; =5 shows lit
+  surfaces white and self-shadowed ones (the side away from the light)
+  black, with no noise.
+- The dancers are drawn fully lit, as in xemu.
+- bindings_smoke, config_smoke, d3d8_smoke and d3d8_states_smoke pass.
+  The full ctest suite was not run.
+
+
+Open questions for maintainers
+------------------------------
+- The NV2A's offset "units" for float depth are taken here as units of the
+  title's scaled Z (the same scale the shadow pass is drawn with). That
+  matches what this title needs; the hardware's exact rule for float
+  formats was not checked.
+- Wireframe and point offsets (79, 80) are not applied.
+- Vulkan and Metal take depth_bias from the same RHI desc but were not
+  tested here.

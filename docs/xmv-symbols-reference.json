@@ -1,0 +1,33 @@
+{
+ "_title": "DDR Ultramix (0x4B4E0019), XDK 5659",
+ "_status": "REFERENCE ONLY -- deliberately NOT in config/extra_symbols/. Do not move it there without reading _why_not_bound.",
+ "_why_not_bound": [
+  "Corrected 2026-11-29: binding these six would NOT black out the backgrounds. recompose's replacements (recompose/src/hle/hle_xmv.c, XMV_OTHERS_TO_XDK) hand any playback they did not create back to the XDK's own body. This title creates every playback through 0x000D36E0, which nothing replaces, so binding the six changes nothing. It would only matter together with a replacement for that create.",
+  "The real player is recompose/src/hle/hle_xmv_play.c: WMV2 through FFmpeg loaded at run time, ADPCM sound, each picture written into the title's surface in LIN_A8R8G8B8, X8R8G8B8 or YUY2. (The header comment of hle_xmv.c, 'it draws nothing', predates it.) The current build has no FFmpeg headers, so it is compiled out ('XMV movies are skipped').",
+  "In this title the XMV movies are the dance backgrounds. game/movies holds 312 .xmv files, and a 30 s run opened Z:\\*.XMV cache copies 165 times during the attract-mode gameplay. The title's own lifted XMV code already decodes and shows them correctly (run06/run07 frame dumps).",
+  "The create the title calls (0x000D36E0) is not XMVPlaybackCreate: it takes 6 arguments (ret 0x18), (4, &source, context, callback 0x00033DA0, callback 0x00033E30, &handle), where XMVPlaybackCreate takes 3 (flags, path, &handle). It looks like the callback-fed create XGRA has at 0x000D975A, which recompose also leaves to the XDK (recompose/config/extra_symbols/41430014.json). Its XDK name is not known."
+ ],
+ "_how": [
+  "Entry points: scripts/section_calls.py <repo> XMV (7 entry points, all called from the title's movie wrapper at 0x00033570..0x00033D80).",
+  "Names: the distance from each entry point to the next matches Breakdown (0x4E4D0009, also XDK 5659; recompose/config/extra_symbols/4E4D0009.json): Destroy->GetStreamInfo +0xE4, ->GetAudioStreamInfo +0x1C, ->CreateAudioStream +0x98, ->Start +0x17F. Start->Update +0xB matches Future Perfect (0x45410066). Every argument count (from ret N) matches the stack_bytes recorded for those titles.",
+  "XMVPlaybackGetCurrentTime is not called from outside the section, so it is not listed."
+ ],
+ "symbols": [
+  {"name": "XMVPlaybackDestroy", "address": 866807, "library": "XMV", "kind": "function", "call": "stdcall", "stack_bytes": 4,
+   "_note": "0x000D39F7, called from 0x00033570 with one argument."},
+  {"name": "XMVPlaybackGetStreamInfo", "address": 867035, "library": "XMV", "kind": "function", "call": "stdcall", "stack_bytes": 8,
+   "_note": "0x000D3ADB, +0xE4 after Destroy as in Breakdown; two arguments; called from 0x00033660."},
+  {"name": "XMVPlaybackGetAudioStreamInfo", "address": 867063, "library": "XMV", "kind": "function", "call": "stdcall", "stack_bytes": 12,
+   "_note": "0x000D3AF7, +0x1C after GetStreamInfo as in Breakdown; three arguments; called from 0x00033660."},
+  {"name": "XMVPlaybackCreateAudioStream", "address": 867215, "library": "XMV", "kind": "function", "call": "stdcall", "stack_bytes": 20,
+   "_note": "0x000D3B8F, +0x98 after GetAudioStreamInfo as in Breakdown; five arguments; called from 0x00033660."},
+  {"name": "XMVPlaybackStart", "address": 867598, "library": "XMV", "kind": "function", "call": "stdcall", "stack_bytes": 4,
+   "_note": "0x000D3D0E, +0x17F after CreateAudioStream as in Breakdown; one argument; called from 0x00033D80."},
+  {"name": "XMVPlaybackUpdate", "address": 867609, "library": "XMV", "kind": "function", "call": "stdcall", "stack_bytes": 16,
+   "_note": "0x000D3D19, +0xB after Start as in Future Perfect; four arguments; called from 0x00033CB0."}
+ ],
+ "unnamed": [
+  {"address": "0x000D36E0", "stack_bytes": 24,
+   "_note": "Callback-driven create, called from 0x00033917 as (4, &source, context, 0x00033DA0, 0x00033E30, &handle); a negative return is failure. XDK name unknown; NOT XMVPlaybackCreate (3 arguments)."}
+ ]
+}
