@@ -152,6 +152,7 @@ void sub_0007BCB0(void);
 void sub_0007BCF0(void);
 void sub_0007BA40(void);
 void sub_00012B50(void);
+void sub_00069BE0(void);
 void sub_0006F390(void);
 void sub_00020380(void);
 void sub_0002C5C0(void);
@@ -192,6 +193,9 @@ recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
     /* Screen transitions' feedback effect at 60 Hz, below. */
     if (xbox_va == 0x00012B50u)
         return sub_00012B50;
+    /* The dancer's trail at 60 Hz, below. */
+    if (xbox_va == 0x00069BE0u)
+        return sub_00069BE0;
     /* Song loading at the console's pace, or fast (fast_loading), below. */
     if (xbox_va == 0x00020380u)
         return sub_00020380;
@@ -1572,6 +1576,33 @@ void sub_00012B50(void)
         n = 6;
     call_body(sub_00012B50_gen, n, fb_step_ms);
     XB32(0x0043E274u) = delta;
+}
+
+/* ── The dancer's trail at 60 Hz ─────────────────────────────────────────
+ *
+ * In play, the background effect (sub_0006B4D0, object in ebp) draws the
+ * dancer into a 640x480 target +0x11C over last frame's copy +0x120, shows
+ * it, and when +0x15D is set calls sub_00069BE0 (eax = object) to copy
+ * +0x11C into +0x120 under a texture factor of alpha +0x13C (0.7): the copy
+ * is the trail, faded once a frame. At 360 fps it faded six times as fast
+ * and its ghosts sat 1/360 s apart, a short smear behind the dancer.
+ *
+ * Here the copy is made once per 60 Hz frame of the guest clock; on frames
+ * between, the dancer is drawn over the same copy as on the console. Below
+ * 60 fps it is made once a frame, as before (a second copy would be the
+ * same picture). */
+extern void sub_00069BE0_gen(void);
+
+void sub_00069BE0(void)
+{
+    static int64_t last;
+    static double due;
+    int n;
+
+    due += frames_60(&last);
+    n = (int)floor(due + 0.5);
+    due -= n;
+    call_body(sub_00069BE0_gen, n > 1 ? 1 : n, NULL);
 }
 
 /* ── Song loading on time, or as fast as possible (fast_loading) ─────────
