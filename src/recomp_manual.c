@@ -151,6 +151,10 @@ void sub_0002C1B0(void);
 void sub_0007BCB0(void);
 void sub_0007BCF0(void);
 void sub_0007BA40(void);
+void sub_0007ED50(void);
+void sub_0007D0C0(void);
+void sub_0007D710(void);
+void sub_0007A660(void);
 void sub_00012B50(void);
 void sub_00069BE0(void);
 void sub_0006F390(void);
@@ -190,6 +194,14 @@ recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
         return sub_0007BCF0;
     if (xbox_va == 0x0007BA40u)
         return sub_0007BA40;
+    if (xbox_va == 0x0007ED50u)
+        return sub_0007ED50;
+    if (xbox_va == 0x0007D0C0u)
+        return sub_0007D0C0;
+    if (xbox_va == 0x0007D710u)
+        return sub_0007D710;
+    if (xbox_va == 0x0007A660u)
+        return sub_0007A660;
     /* Screen transitions' feedback effect at 60 Hz, below. */
     if (xbox_va == 0x00012B50u)
         return sub_00012B50;
@@ -1517,16 +1529,112 @@ static void edit_scroll(void (*step_gen)(void), int to_zero)
 void sub_0007BCB0(void) { edit_scroll(sub_0007BCB0_gen, 1); }
 void sub_0007BCF0(void) { edit_scroll(sub_0007BCF0_gen, 0); }
 
-void sub_0007BA40(void)
+/* Whole 60 Hz frames due on one clock. A frame of about 1/60 s is always one,
+ * so that jitter at 60 fps cannot turn 1, 1 into 0, 2. */
+typedef struct { int64_t last; double due; } EditClock;
+
+static int edit_ticks(EditClock *c)
 {
-    static int64_t last;
-    static double due;
+    double d = frames_60(&c->last);
     int n;
 
-    due += frames_60(&last);
-    n = (int)floor(due + 0.5);
-    due -= n;
-    call_body(sub_0007BA40_gen, n, NULL);
+    if (d > 0.9 && d < 1.1)
+        return 1;
+    c->due += d;
+    n = (int)floor(c->due + 0.5);
+    if (n < 0)
+        n = 0;
+    c->due -= n;
+    return n;
+}
+
+/* Edit Mode's input, sub_0007ED50, once a frame in the chart. It counts in
+ * calls: [0x005203EC], the right trigger held (the marker set at 0, all
+ * markers cleared past 30); +0x98, an arrow held (a freeze arrow from 24);
+ * the left stick up/down, a measure a call; [obj], calls to wait after the
+ * tool menu (10). It also takes no input while +0x2C is between zoom levels,
+ * which needs sub_0007BA40 to step after every call: with that alone at 60 Hz
+ * a held stick went through the middle level before the zoom began.
+ *
+ * So it runs at 60 Hz, and BA40 and the caller's +0x98 count with it. A frame
+ * with a new press runs it at once, for no added latency and because a press
+ * is seen on one frame only; the next one is then due that much later. */
+extern void sub_0007ED50_gen(void);
+extern void sub_0007D0C0_gen(void);
+extern void sub_0007D710_gen(void);
+extern void sub_0007A660_gen(void);
+
+static int g_edit_n = 1;                    /* 60 Hz frames this frame stands for */
+
+static int edit_new_press(void)
+{
+    uint32_t port = XB32(0x0050183Cu), pad = 0x0041AE48u + port * 0x9Cu;
+
+    if (port > 3u)
+        return 1;
+    return XB16(pad + 0x14u) || XB32(pad + 0x1Eu) || XB32(pad + 0x22u);
+}
+
+void sub_0007ED50(void)
+{
+    static EditClock clock;
+
+    g_edit_n = edit_ticks(&clock);
+    if (!g_edit_n && edit_new_press()) {
+        g_edit_n = 1;
+        clock.due -= 1.0;
+    }
+    if (!g_edit_n)
+        g_eax = 0;                          /* nothing chosen */
+    call_body(sub_0007ED50_gen, g_edit_n ? 1 : 0, NULL);
+}
+
+void sub_0007BA40(void)
+{
+    static EditClock clock;
+
+    if (XB32(g_esp) == 0x00079E78u) {       /* in the chart, after sub_0007ED50 */
+        if (!g_edit_n)
+            XB32(EDIT_OBJ + 0x98u) -= 1u;   /* the caller adds 1 next */
+        call_body(sub_0007BA40_gen, g_edit_n, NULL);
+        return;
+    }
+    call_body(sub_0007BA40_gen, edit_ticks(&clock), NULL);
+}
+
+/* The arrows' flash while recording (+0xC8, eight bytes down by 1 a call). */
+void sub_0007D0C0(void)
+{
+    static EditClock clock;
+
+    call_body(sub_0007D0C0_gen, edit_ticks(&clock), NULL);
+}
+
+/* QUANTIZE on the marked part: +0x71, eight calls, then it is done. */
+void sub_0007D710(void)
+{
+    static EditClock clock;
+
+    call_body(sub_0007D710_gen, edit_ticks(&clock), NULL);
+}
+
+/* Playing or recording the chart: the wait before the music (+0xB0, up by 1
+ * a frame to 120) and the fade +0xC6 (down by 15) are counted inside it, so
+ * a count made on a frame with no 60 Hz frame due is taken back. */
+void sub_0007A660(void)
+{
+    static EditClock clock;
+    int n = edit_ticks(&clock);
+    uint32_t wait = XB32(EDIT_OBJ + 0xB0u);
+    uint8_t fade = (uint8_t)XB8(EDIT_OBJ + 0xC6u);
+
+    sub_0007A660_gen();
+    if (n)
+        return;
+    if (XB32(EDIT_OBJ + 0xB0u) == wait + 1u)
+        XB32(EDIT_OBJ + 0xB0u) = wait;
+    if ((uint8_t)XB8(EDIT_OBJ + 0xC6u) == (uint8_t)(fade - 15u))
+        XB8(EDIT_OBJ + 0xC6u) = (int8_t)fade;
 }
 
 /* ── Screen transitions' feedback effect at 60 Hz ──────────────────────
