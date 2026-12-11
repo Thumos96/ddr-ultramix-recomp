@@ -601,7 +601,11 @@ static void smooth_position(uint32_t obj, double exact)
  * next frame, and HERE WE GO! played again mid-song (6, 12, 24 s apart in
  * the test; never at 60 fps, where a frame moves about 40). So the position
  * never goes back by less than a beat: a real jump back (a restart) is
- * whole beats and still goes through. */
+ * whole beats and still goes through. Only from a position this wrote the
+ * frame before: a song starts with +0xC6D4 at 0 and its chart less than a
+ * beat before it (ABSOLUTE at -4000, .59 at -1056), and held at 0 there the
+ * bars stood still until the song reached beat 0, with READY! passed over
+ * (the user's Training video, 2026-12-10). */
 void exact_timing_frame(uint32_t obj, double exact);   /* below */
 static void claim_frame(uint32_t obj);                  /* below */
 extern volatile int g_step_logs;                        /* step_log.c */
@@ -609,6 +613,9 @@ static double g_frame_exact;                            /* this frame's song tim
 
 void sub_0002CEE0(void)
 {
+    static int32_t last_out;                  /* the position this wrote last frame */
+    static uint32_t last_obj;
+    static int have_last;
     uint32_t obj = g_esi;
     extern uint32_t g_play_obj_seen;          /* below: the judging hooks' song time */
     extern volatile int g_exact_timing;
@@ -629,8 +636,11 @@ void sub_0002CEE0(void)
     smooth_position(obj, exact);
     prev = (int32_t)XB32(obj + 0xC6D4u);
     now = (int32_t)XB32(obj + 0xC6D8u);
-    if (now < prev && prev - now < 4096)
+    if (have_last && obj == last_obj && prev == last_out && now < prev && prev - now < 4096)
         XB32(obj + 0xC6D8u) = (uint32_t)prev;
+    last_out = (int32_t)XB32(obj + 0xC6D8u);
+    last_obj = obj;
+    have_last = 1;
 }
 
 /* ── Judging at the press (instant_judge; RECOMP_INSTANT_JUDGE) ───────────
