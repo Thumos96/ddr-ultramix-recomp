@@ -1595,6 +1595,121 @@ index 4d1d029..2de6ac8 100644
  
      *ppTex = &cube->iface;
      return S_OK;
+diff --git a/src/d3d/d3d8_shaders.c b/src/d3d/d3d8_shaders.c
+index eb0e152..a74315f 100644
+--- a/src/d3d/d3d8_shaders.c
++++ b/src/d3d/d3d8_shaders.c
+@@ -539,6 +539,32 @@ static RhiBuffer *g_vs_cb = NULL;       /* VS transform CB (b0) */
+ static RhiBuffer *g_vs_light_cb = NULL; /* VS lighting CB (b1) */
+ static RhiBuffer *g_ps_cb = NULL;       /* PS constant buffer */
+ 
++/* A fixed-function draw fills three constant blocks before it is drawn. Each
++ * was filled field by field straight into the mapped buffer, which is
++ * write-combined memory, slow to write piecemeal and very slow to read (the
++ * |= on flags reads it): a fifth of the frame on a screen of many small draws
++ * (DDR Ultramix 2's music select, about 560 a frame). Now a block is built in
++ * ordinary memory and copied in whole. Music select went from 290 to 396 fps
++ * uncapped (two alternating runs of each build, D3D11). DDR Ultramix 1's
++ * music select: 910-1,019 fps before, 1,141-1,246 after (three runs each,
++ * D3D11); Vulkan's mapped buffers are cheaper to fill, and there it made no
++ * measurable difference.
++ *
++ * Sending a block only when it differed from the last one sent to the same
++ * buffer was tried with it and gained nothing measurable, and in about one run
++ * in seven of that title the Challenge Mode header and button hints were
++ * missing for the whole run (4 of 27 runs; 0 of 12 with every block sent, 0 of
++ * 19 before the change). Why was not found, so every block is sent. */
++static void cb_send(RhiBuffer *b, const void *data, size_t size)
++{
++    void *m = rhi_buffer_map(b, RHI_MAP_WRITE_DISCARD);
++
++    if (!m)
++        return;
++    memcpy(m, data, size);
++    rhi_buffer_unmap(b);
++}
++
+ /* Fixed-function PS cache, keyed by per-stage texture signature.
+  * The texture object declarations must match the dimensions of the SRVs
+  * bound at each stage, so the PS is recompiled when the set of
+@@ -950,7 +976,6 @@ void d3d8_shaders_shutdown(void)
+ static void ff_vs_prepare_draw(DWORD fvf)
+ {
+     RhiVertexLayout *layout;
+-    void *mapped;
+     const D3DMATRIX *world, *view, *proj;
+     const DWORD *rs;
+     UINT tex_count;
+@@ -968,9 +993,9 @@ static void ff_vs_prepare_draw(DWORD fvf)
+         rhi_set_vertex_layout(layout);
+ 
+     /* ---- VS Transform CB (b0) ---- */
+-    mapped = rhi_buffer_map(g_vs_cb, RHI_MAP_WRITE_DISCARD);
+-    if (mapped) {
+-        VSTransformConstants *cb = (VSTransformConstants *)mapped;
++    {
++        static VSTransformConstants staged;
++        VSTransformConstants *cb = &staged;
+         UINT i;
+         memset(cb, 0, sizeof(*cb));
+ 
+@@ -1115,13 +1140,13 @@ static void ff_vs_prepare_draw(DWORD fvf)
+             cb->texcoord_index[i] = ts ? ts[D3DTSS_TEXCOORDINDEX] : (UINT)i;
+         }
+ 
+-        rhi_buffer_unmap(g_vs_cb);
++        cb_send(g_vs_cb, cb, sizeof *cb);
+     }
+ 
+     /* ---- VS Lighting CB (b1) ---- */
+-    mapped = rhi_buffer_map(g_vs_light_cb, RHI_MAP_WRITE_DISCARD);
+-    if (mapped) {
+-        VSLightingConstants *lb = (VSLightingConstants *)mapped;
++    {
++        static VSLightingConstants staged;
++        VSLightingConstants *lb = &staged;
+         const D3DMATERIAL8 *mat = d3d8_GetMaterial();
+         UINT i, active_count = 0;
+         memset(lb, 0, sizeof(*lb));
+@@ -1180,7 +1205,7 @@ static void ff_vs_prepare_draw(DWORD fvf)
+         }
+         lb->num_lights = active_count;
+ 
+-        rhi_buffer_unmap(g_vs_light_cb);
++        cb_send(g_vs_light_cb, lb, sizeof *lb);
+     }
+ 
+     {
+@@ -1214,7 +1239,6 @@ static int ff_op_reads_texture(DWORD op, DWORD arg1, DWORD arg2)
+ void d3d8_shaders_prepare_draw(DWORD handle)
+ {
+     RhiShader *ps;
+-    void *mapped;
+     const DWORD *rs;
+ 
+     if (!rhi_device_ready()) return;
+@@ -1253,9 +1277,9 @@ void d3d8_shaders_prepare_draw(DWORD handle)
+     rs = d3d8_GetRenderStates();
+ 
+     /* ---- PS Constant Buffer ---- */
+-    mapped = rhi_buffer_map(g_ps_cb, RHI_MAP_WRITE_DISCARD);
+-    if (mapped) {
+-        PSConstants *pc = (PSConstants *)mapped;
++    {
++        static PSConstants staged;
++        PSConstants *pc = &staged;
+         UINT stage;
+         memset(pc, 0, sizeof(*pc));
+ 
+@@ -1363,7 +1387,7 @@ void d3d8_shaders_prepare_draw(DWORD handle)
+                 pc->stage_color[stage][0] = D3DTOP_DISABLE;
+         }
+ 
+-        rhi_buffer_unmap(g_ps_cb);
++        cb_send(g_ps_cb, pc, sizeof *pc);
+     }
+ 
+     rhi_set_uniform_buffers(RHI_STAGE_PIXEL, 0, 1, &g_ps_cb);
 diff --git a/src/d3d/d3d8_states.c b/src/d3d/d3d8_states.c
 index 6fef809..6c96d14 100644
 --- a/src/d3d/d3d8_states.c
@@ -2729,7 +2844,7 @@ index 0000000..f7963cf
 +    apply_all();
 +}
 diff --git a/src/d3d/d3d8_vsh.c b/src/d3d/d3d8_vsh.c
-index 558df2c..df61024 100644
+index 558df2c..bebaeb0 100644
 --- a/src/d3d/d3d8_vsh.c
 +++ b/src/d3d/d3d8_vsh.c
 @@ -994,10 +994,21 @@ int d3d8_vsh_generate_hlsl(const NV2AVshProgram *program,
@@ -2755,6 +2870,50 @@ index 558df2c..df61024 100644
          "        float xboxW = oPos.w;\n"
          "        oPos -= xboxScreenspaceOffset;\n"
          "        oPos /= xboxScreenspaceScale;\n"
+@@ -1889,6 +1900,32 @@ void d3d8_vsh_set_constant(int start_reg, const float *data, int count)
+     g_vsh_constants_dirty = TRUE;
+ }
+ 
++/* The hash of a declaration, remembered for the last few given. An
++ * immediate-mode draw under a program sets the sixteen-register layout and
++ * then the program's own declaration back, every draw (hle_d3d8.c), and
++ * hashing them byte by byte each time was 3% of a menu frame with ~560 such
++ * draws (DDR Ultramix 2's music select). Comparing is far cheaper. DDR
++ * Ultramix 1's music select: about 4% more frames a second, D3D11 and Vulkan
++ * alike (two alternating runs of each build on each). */
++static uint32_t decl_hash_of(const D3D8VshInput *decl, int count)
++{
++    enum { N = 4 };
++    static struct { int count; uint32_t hash; D3D8VshInput decl[NV2A_VS_MAX_INPUTS]; } memo[N];
++    static int next;
++    size_t bytes = (size_t)count * sizeof *decl;
++    int i;
++
++    for (i = 0; i < N; i++)
++        if (memo[i].count == count && memcmp(memo[i].decl, decl, bytes) == 0)
++            return memo[i].hash;
++    i = next;
++    next = (next + 1) % N;
++    memo[i].count = count;
++    memcpy(memo[i].decl, decl, bytes);
++    memo[i].hash = fnv1a_hash(decl, bytes);
++    return memo[i].hash;
++}
++
+ HRESULT d3d8_vsh_set_declaration(DWORD handle, const D3D8VshInput *inputs, int count)
+ {
+     int slot;
+@@ -1906,9 +1943,7 @@ HRESULT d3d8_vsh_set_declaration(DWORD handle, const D3D8VshInput *inputs, int c
+     vsh->decl_count = count;
+     if (count)
+         memcpy(vsh->decl, inputs, (size_t)count * sizeof(*inputs));
+-    vsh->decl_hash = count
+-        ? fnv1a_hash(vsh->decl, (size_t)count * sizeof(vsh->decl[0]))
+-        : 0;
++    vsh->decl_hash = count ? decl_hash_of(vsh->decl, count) : 0;
+     return S_OK;
+ }
+ 
 diff --git a/src/d3d/d3d8_xbox.h b/src/d3d/d3d8_xbox.h
 index 2ac1e91..42d3541 100644
 --- a/src/d3d/d3d8_xbox.h
