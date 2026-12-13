@@ -160,6 +160,8 @@ void sub_00069BE0(void);
 void sub_0006F390(void);
 void sub_00020380(void);
 void sub_0002C5C0(void);
+void sub_0002DF40(void);
+void sub_000506C0(void);
 
 recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
 {
@@ -215,6 +217,11 @@ recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
         return sub_0002C5C0;
     if (xbox_va == 0x0006F390u)
         return sub_0006F390;
+    /* The life gauge and held-button repeats at their 60 fps speed, below. */
+    if (xbox_va == 0x0002DF40u)
+        return sub_0002DF40;
+    if (xbox_va == 0x000506C0u)
+        return sub_000506C0;
     return (recomp_func_t)0;
 }
 
@@ -1694,6 +1701,77 @@ void sub_00012B50(void)
         n = 6;
     call_body(sub_00012B50_gen, n, fb_step_ms);
     XB32(0x0043E274u) = delta;
+}
+
+/* ── The life gauge at its 60 fps speed ─────────────────────────────────
+ *
+ * sub_0002DF40 (from sub_00020990, every way to play a song; arg the play
+ * object 0x001E9B28) works out each player's life again every frame (+0x129A4
+ * + p * 0x61C0, 0-1000, from +0x129A0 and the judged notes) and moves the
+ * gauge's shown value +0x129A8 toward it by gap * frame ms * 3 / 1000 (6 /
+ * 1000 under 280), whole numbers, but by at least 1 a frame. At 60 fps a small
+ * change took a few hundred ms to fill in; uncapped, 1 a frame of ~1 ms, it
+ * jumped there at once.
+ *
+ * Here it runs once per 60 Hz frame of the guest clock (0 or more a frame),
+ * each with [0x0043E274] set to the console's 16-17 ms, as sub_00012B50
+ * does. Life is worked out from scratch each run, so it is at most a 60 Hz
+ * frame behind. */
+extern void sub_0002DF40_gen(void);
+
+static double g_life_ms_due;
+
+static void life_step_ms(int i)
+{
+    int ms;
+
+    (void)i;
+    g_life_ms_due += 1000.0 / 60.0;
+    ms = (int)g_life_ms_due;
+    g_life_ms_due -= ms;
+    XB32(0x0043E274u) = (uint32_t)ms;
+}
+
+void sub_0002DF40(void)
+{
+    static EditClock clock;
+    uint32_t delta = XB32(0x0043E274u);
+    int n = edit_ticks(&clock);
+
+    if (n > 6)
+        n = 6;
+    call_body(sub_0002DF40_gen, n, life_step_ms);
+    XB32(0x0043E274u) = delta;
+}
+
+/* ── Held-button repeats at their 60 fps rhythm ─────────────────────────
+ *
+ * The menus' held-direction repeat (sub_0002E9D0, 0002EA50, 0002EAD0,
+ * 0002EB50: the song wheel and other lists), a screen-step wait
+ * (sub_00034AF0) and an Edit Mode timer (sub_00082830) use the timer pool at
+ * 0x00502B70 (16 of: on, interval ms, start ms). sub_000506C0 (eax = timer,
+ * ecx = ms) starts one at now; it is due once now - start >= interval, and a
+ * repeat starts it again at the frame it fired. So at 60 fps an interval
+ * waits for whole frames: the song wheel's 60 ms repeat (after 500 ms,
+ * table 0x001DB11C) took 4 frames, 66.7 ms, 15 songs a second; uncapped it
+ * took 60 ms, and held 3 s the wheel ran about 4 songs further.
+ *
+ * Here the interval is the whole 60 Hz frames it waited at 60 fps, less 1 ms
+ * for the clock's whole-ms jitter: at 60 (and 30) fps it fires on the same
+ * frame as before, above 60 at the same time. */
+extern void sub_000506C0_gen(void);
+
+void sub_000506C0(void)
+{
+    uint32_t ms = g_ecx;
+
+    if (ms > 0u && ms < 0x00100000u) {
+        uint32_t frames = (ms * 60u + 999u) / 1000u;
+        uint32_t frame_ms = frames * 1000u / 60u;
+
+        g_ecx = frame_ms > 0u ? frame_ms - 1u : ms;
+    }
+    sub_000506C0_gen();
 }
 
 /* ── The dancer's trail at 60 Hz ─────────────────────────────────────────
