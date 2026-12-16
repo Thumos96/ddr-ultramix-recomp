@@ -52,6 +52,8 @@ The build checks that it is the right disc and region before using it.
 Double-click `build-desktop.cmd` (Windows), or run `sh build-desktop.sh` (Linux). Both
 run `scripts/build.py`, which extracts the disc, recompiles the game to C and compiles
 it. It takes a few minutes. When it asks whether to download DXC, see step 6.
+It uses half of your processor's cores and stays off the first one, so the PC stays
+usable meanwhile; `py -3 scripts/build.py --jobs 8` runs 8 compilers at once instead.
 
 The first build also downloads recompose (about 50 MB) from its GitHub repository into
 `recompose/`, with the libraries it builds with (SDL, the Vulkan headers and others),
