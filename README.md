@@ -19,6 +19,10 @@ but is untested.
 
 - **Visual Studio 2022 or newer**, or its free **Build Tools**, with the workload
   "Desktop development with C++". It includes CMake, which the build finds by itself.
+  Optional, for a game that runs about a fifth faster: the components "C++ Clang Compiler
+  for Windows" and "MSBuild support for LLVM (clang-cl) toolset". The build uses them when
+  they are there. If you have built the game before, delete `build\CMakeCache.txt` and
+  `build\CMakeFiles` first.
 - **Python 3.10 or newer** from [python.org](https://www.python.org/), then the
   disassembler the recompiler uses:
 

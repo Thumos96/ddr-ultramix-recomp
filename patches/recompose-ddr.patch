@@ -319,10 +319,20 @@ index c6f6050..789f565 100644
                  cb->shadow_max[i] = 1.0f; break;
              }
 diff --git a/src/d3d/d3d8_device.c b/src/d3d/d3d8_device.c
-index cad4d82..a2bcfd4 100644
+index cad4d82..ee7aa74 100644
 --- a/src/d3d/d3d8_device.c
 +++ b/src/d3d/d3d8_device.c
-@@ -239,26 +239,26 @@ RhiView  *d3d8_GetDefaultTargetView(void) { return g_device_state.rhi_default_rt
+@@ -91,6 +91,9 @@ typedef struct D3D8DeviceState {
+ static D3D8DeviceState g_device_state;
+ static IDirect3DDevice8 g_device;
+ static BOOL g_device_initialized = FALSE;
++/* Counts changes of value in the transforms, the material and the lights,
++ * which are too large to compare for every draw (merge_matches). */
++static unsigned long g_state_version;
+ 
+ /* Current resource bindings */
+ static IDirect3DVertexBuffer8 *g_cur_vb = NULL;
+@@ -239,26 +242,26 @@ RhiView  *d3d8_GetDefaultTargetView(void) { return g_device_state.rhi_default_rt
  
  /* The device's depth as a shader input (d3d8_depthcopy.c), NULL where the
   * backend could not make it sampleable. Remade if the image is. */
@@ -358,7 +368,7 @@ index cad4d82..a2bcfd4 100644
  }
  
  RhiImage *d3d8_GetDepthImage(void) { return g_device_state.depth_image; }
-@@ -277,6 +277,24 @@ static struct { int valid; float m33, m34, m43, m44; } g_wbuffer;
+@@ -277,6 +280,24 @@ static struct { int valid; float m33, m34, m43, m44; } g_wbuffer;
  static D3D8Surface *g_auto_ds;
  static D3D8Surface *g_cur_ds;
  
@@ -383,7 +393,7 @@ index cad4d82..a2bcfd4 100644
  void d3d8_NoteDepthWrite(const DWORD *rs)
  {
      const D3DMATRIX *p;
-@@ -541,12 +559,14 @@ static void present_scene(void);
+@@ -541,12 +562,14 @@ static void present_scene(void);
   * on it, at the shape d3d8_display_wide_now gives for this frame, then
   * note the frame done. */
  static void follow_vrr(void);
@@ -398,7 +408,7 @@ index cad4d82..a2bcfd4 100644
      two_d_tag_frame();
      present_scene();
      d3d8_display_frame_done();
-@@ -555,16 +575,49 @@ static void present_resolve(void)
+@@ -555,16 +578,49 @@ static void present_resolve(void)
  /* xbox_D3D8SetFullscreen: set by the window's thread, acted on here, on the
   * thread that presents, because the swap chain is not the window thread's
   * to change. */
@@ -451,7 +461,7 @@ index cad4d82..a2bcfd4 100644
  static void follow_vrr(void)
  {
      static int setting = -1, applied = -1;
-@@ -572,7 +625,8 @@ static void follow_vrr(void)
+@@ -572,7 +628,8 @@ static void follow_vrr(void)
  
      if (setting < 0)
          setting = recomp_config_bool("RECOMP_VRR", "vrr", 1);
@@ -461,7 +471,7 @@ index cad4d82..a2bcfd4 100644
      if (want != applied) {
          applied = want;
          rhi_swapchain_set_vrr(want);
-@@ -711,12 +765,17 @@ void xbox_D3D8SetUiHook(void (*draw)(void *out_view, unsigned width, unsigned he
+@@ -711,12 +768,17 @@ void xbox_D3D8SetUiHook(void (*draw)(void *out_view, unsigned width, unsigned he
      g_ui_hook = draw;
  }
  
@@ -479,7 +489,7 @@ index cad4d82..a2bcfd4 100644
      if (!rhi_swapchain_view() || !s->rhi_scene_srv)
          return;
  
-@@ -1288,6 +1347,7 @@ static ULONG __stdcall dev_Release(IDirect3DDevice8 *self)
+@@ -1288,6 +1350,7 @@ static ULONG __stdcall dev_Release(IDirect3DDevice8 *self)
          d3d8_movie_shutdown();
          xbox_D3D8ScreenCopyShutdown();
          xbox_D3D8DepthCopyShutdown();
@@ -487,7 +497,283 @@ index cad4d82..a2bcfd4 100644
          d3d8_display_shutdown();
          d3d8_vsh_shutdown();
          d3d8_combiners_shutdown();
-@@ -2607,8 +2667,10 @@ static HRESULT __stdcall dev_CreateRenderTarget(IDirect3DDevice8 *self, UINT Wid
+@@ -1577,6 +1640,8 @@ static HRESULT __stdcall dev_SetTransform(IDirect3DDevice8 *self, D3DTRANSFORMST
+     (void)self;
+     g_d3d_settransform_count++;
+     if ((DWORD)State < MAX_TRANSFORMS && pMatrix) {
++        if (memcmp(&g_device_state.transforms[(DWORD)State], pMatrix, sizeof *pMatrix) != 0)
++            g_state_version++;
+         g_device_state.transforms[(DWORD)State] = *pMatrix;
+     }
+     return S_OK;
+@@ -2366,6 +2431,227 @@ static int glow_through_camera(const void *verts, UINT stride, UINT count)
+     return 0;
+ }
+ 
++/* Runs of small draws made into one.
++ *
++ * A title's 2D layer is often one Begin/End quad per letter: DDR Ultramix 2's
++ * music select makes 570 draws a frame, and four in five of them have exactly
++ * the state of the one before. Each cost three constant blocks, a ring map
++ * and a draw in the driver. Such a run is drawn as one list instead: the
++ * first is set up as ever and then held (rhi_hold_draw), a draw that matches
++ * it adds its triangles, and the list is issued before any other call that
++ * reaches the GPU. The primitives of one list are rasterised and blended in
++ * order, as separate draws are, so the picture is the same.
++ *
++ * "Matches" is by value, at the draw: everything the set-up reads. A draw
++ * that may be treated by itself (a register-combiner shader, one that samples
++ * its own target, the title's own 2D test, a placement judged per draw) is
++ * never held. RECOMP_MERGE_DRAWS=0
++ * turns it off; RECOMP_MERGE_STATS=1 prints how many draws were merged. */
++#define MERGE_BYTES (256u * 1024u)
++
++static XboxD3D8ScreenSpaceTest g_title_2d_test;        /* below */
++static int two_d_tag_log(void);
++
++static struct {
++    BOOL                   held;
++    uint32_t               topology, count;  /* of the list; vertices in `data` */
++    UINT                   bytes, stride;
++    DWORD                  handle;
++    unsigned long          version;
++    BOOL                   scissor_enabled, two_d, squeeze;
++    RhiRect                scissor;
++    int                    scissors_off, placement;
++    D3D8VshDrawKey         vsh;
++    D3D8Surface           *rt, *ds;
++    IDirect3DVertexBuffer8 *vb;
++    IDirect3DBaseTexture8 *textures[4];
++    D3DVIEWPORT8           viewport;
++    DWORD                  render_states[MAX_RENDER_STATES];
++    DWORD                  tss[MAX_TEXTURE_STAGES][MAX_TSS_STATES];
++    BYTE                   data[MERGE_BYTES];
++} g_merge;
++static unsigned long g_merge_draws, g_merge_added;
++
++static void merge_issue(void)
++{
++    UINT offset;
++
++    if (!g_merge.held)
++        return;
++    g_merge.held = FALSE;
++    offset = up_ring_upload(&g_up_vertex_ring, g_merge.data, g_merge.bytes);
++    if (offset == (UINT)-1)
++        return;
++    rhi_set_vertex_buffer(0, g_up_vertex_ring.buffer, g_merge.stride, offset);
++    rhi_draw(g_merge.count, 0);
++    if (g_cur_vb) {
++        D3D8VertexBuffer *vb = (D3D8VertexBuffer *)g_cur_vb;
++        rhi_set_vertex_buffer(0, vb->buffer, g_cur_vb_stride, 0);
++    }
++}
++
++static int merge_on(void)
++{
++    static int on = -1;
++
++    if (on < 0) {
++        const char *v = getenv("RECOMP_MERGE_DRAWS");
++        const char *probe = getenv("RECOMP_D3D8_STAGE0_PROBE");
++
++        on = !(v && *v == '0') && !(probe && *probe) && !two_d_tag_log();
++    }
++    return on;
++}
++
++/* A primitive type as the list it can be added to: the vertices it was given
++ * and the vertices it becomes. FALSE for one that is not drawn this way. */
++static BOOL merge_shape(D3DPRIMITIVETYPE type, UINT prims, uint32_t *topology, UINT *given, UINT *out)
++{
++    *topology = RHI_TOPOLOGY_TRIANGLES;
++    *out = prims * 3u;
++    switch (type) {
++    case D3DPT_TRIANGLELIST:  *given = prims * 3u; return TRUE;
++    case D3DPT_TRIANGLESTRIP:
++    case D3DPT_TRIANGLEFAN:   *given = prims + 2u; return TRUE;
++    case D3DPT_QUADLIST:      *given = prims * 4u; *out = prims * 6u; return TRUE;
++    case D3DPT_LINELIST:
++        *topology = RHI_TOPOLOGY_LINES;
++        *given = *out = prims * 2u;
++        return TRUE;
++    default:
++        return FALSE;
++    }
++}
++
++/* Whether a draw of this kind may be held at all, with the state as it is. */
++static BOOL merge_allowed(D3DPRIMITIVETYPE type, UINT prims, UINT stride)
++{
++    UINT given, n, i;
++    uint32_t topology;
++
++    if (!merge_on() || !prims || prims >= 4096u ||
++        !merge_shape(type, prims, &topology, &given, &n) || n * stride > MERGE_BYTES)
++        return FALSE;
++    if (g_cur_rt)                           /* feedback_begin */
++        for (i = 0; i < MAX_TEXTURE_STAGES; i++)
++            if (g_cur_textures[i] && d3d8_base_resource(g_cur_textures[i]) == g_cur_rt->image)
++                return FALSE;
++    return !d3d8_combiners_active() && !g_title_2d_test &&
++           g_2d_placement <= XBOX_D3D8_2D_RIGHT;
++}
++
++static void merge_add(D3DPRIMITIVETYPE type, UINT prims, const void *verts, UINT stride)
++{
++    BYTE *out = g_merge.data + g_merge.bytes;
++    const BYTE *v = (const BYTE *)verts;
++    UINT i, n = prims * 3u;
++
++    if (type == D3DPT_QUADLIST) {            /* as convert_fan_or_quad */
++        n = prims * 6u;
++        for (i = 0; i < prims; i++, v += 4u * stride, out += 6u * stride) {
++            memcpy(out, v, 3u * stride);
++            memcpy(out + 3u * stride, v, stride);
++            memcpy(out + 4u * stride, v + 2u * stride, 2u * stride);
++        }
++    } else if (type == D3DPT_TRIANGLEFAN) {
++        for (i = 0; i < prims; i++, out += 3u * stride) {
++            memcpy(out, v, stride);
++            memcpy(out + stride, v + (i + 1u) * stride, 2u * stride);
++        }
++    } else if (type == D3DPT_TRIANGLESTRIP) {
++        /* Every second triangle turned, in the order the strip itself gives
++         * it: 0 1 2, 1 3 2, 2 3 4. */
++        for (i = 0; i < prims; i++, v += stride, out += 3u * stride) {
++            memcpy(out, v, stride);
++            if (i & 1u) {
++                memcpy(out + stride, v + 2u * stride, stride);
++                memcpy(out + 2u * stride, v + stride, stride);
++            } else {
++                memcpy(out + stride, v + stride, 2u * stride);
++            }
++        }
++    } else {
++        if (type == D3DPT_LINELIST)
++            n = prims * 2u;
++        memcpy(out, v, (size_t)n * stride);
++    }
++    g_merge.count += n;
++    g_merge.bytes += n * stride;
++}
++
++/* Whether the draw in hand would be set up exactly as the held one was. */
++static BOOL merge_matches(D3DPRIMITIVETYPE type, UINT prims, const void *verts, UINT stride)
++{
++    const D3D8DeviceState *s = &g_device_state;
++    UINT given, n;
++    uint32_t topology;
++    D3D8VshDrawKey key;
++
++    if (!g_merge.held || !merge_shape(type, prims, &topology, &given, &n) ||
++        g_merge.topology != topology || g_merge.stride != stride || g_merge.handle != s->vertex_shader ||
++        n * stride > MERGE_BYTES - g_merge.bytes || g_merge.version != g_state_version ||
++        memcmp(g_merge.textures, g_cur_textures, sizeof g_merge.textures) != 0 ||
++        g_merge.rt != g_cur_rt || g_merge.ds != g_cur_ds || g_merge.vb != g_cur_vb || g_merge.placement != g_2d_placement ||
++        g_merge.two_d != g_2d_screen_space || g_merge.squeeze != g_2d_squeeze ||
++        g_merge.scissor_enabled != g_scissor_enabled || g_merge.scissors_off != g_scissors_off ||
++        memcmp(&g_merge.scissor, &g_scissor, sizeof g_scissor) != 0 ||
++        memcmp(&g_merge.viewport, &s->viewport, sizeof s->viewport) != 0 ||
++        memcmp(g_merge.tss, s->tss, sizeof s->tss) != 0 ||
++        memcmp(g_merge.render_states, s->render_states, sizeof s->render_states) != 0)
++        return FALSE;
++    d3d8_vsh_draw_key(s->vertex_shader, &key);
++    if (memcmp(&key, &g_merge.vsh, sizeof key) != 0)
++        return FALSE;
++    /* Widescreen: a 2D draw that spans the picture is not squeezed, judged
++     * from its own vertices (d3d8_place_2d_draw). */
++    return !(g_merge.two_d && d3d8_display_wide_now() && g_2d_placement == XBOX_D3D8_2D_AUTO &&
++             (d3d8_draw_escapes_squeeze(verts, stride, given) ? TRUE : FALSE) == g_2d_squeeze);
++}
++
++/* The set-up is done: keep the draw back, with what it was set up from. */
++static void merge_hold(D3DPRIMITIVETYPE type, UINT prims, uint32_t topology,
++                       const void *verts, UINT stride)
++{
++    const D3D8DeviceState *s = &g_device_state;
++
++    g_merge.count = g_merge.bytes = 0;
++    g_merge.topology = topology;
++    g_merge.stride = stride;
++    g_merge.handle = s->vertex_shader;
++    g_merge.version = g_state_version;
++    g_merge.scissor_enabled = g_scissor_enabled;
++    g_merge.scissor = g_scissor;
++    g_merge.scissors_off = g_scissors_off;
++    g_merge.two_d = g_2d_screen_space;
++    g_merge.squeeze = g_2d_squeeze;
++    g_merge.placement = g_2d_placement;
++    d3d8_vsh_draw_key(s->vertex_shader, &g_merge.vsh);
++    g_merge.rt = g_cur_rt;
++    g_merge.ds = g_cur_ds;
++    g_merge.vb = g_cur_vb;
++    memcpy(g_merge.textures, g_cur_textures, sizeof g_merge.textures);
++    g_merge.viewport = s->viewport;
++    memcpy(g_merge.render_states, s->render_states, sizeof s->render_states);
++    memcpy(g_merge.tss, s->tss, sizeof s->tss);
++    merge_add(type, prims, verts, stride);
++    g_merge.held = TRUE;
++    rhi_hold_draw(merge_issue);
++}
++
++static void merge_stats(int added)
++{
++    static int on = -1;
++
++    if (on < 0)
++        on = getenv("RECOMP_MERGE_STATS") != NULL;
++    if (!on)
++        return;
++    g_merge_added += added;
++    if (++g_merge_draws % 1000000u == 0)
++        fprintf(stderr, "[MERGE] %lu of %lu user-pointer draws added to the one before\n",
++                g_merge_added, g_merge_draws);
++}
++
+ static HRESULT __stdcall dev_DrawPrimitiveUP(IDirect3DDevice8 *self, D3DPRIMITIVETYPE PrimitiveType, UINT PrimitiveCount, const void *pVertexData, UINT VertexStreamZeroStride)
+ {
+     (void)self;
+@@ -2374,6 +2660,7 @@ static HRESULT __stdcall dev_DrawPrimitiveUP(IDirect3DDevice8 *self, D3DPRIMITIV
+     UINT vertex_count, vb_size, ring_offset;
+     const void *draw_data = pVertexData;
+     void *converted = NULL, *softened = NULL;
++    BOOL hold;
+ 
+     if (!pVertexData || !VertexStreamZeroStride) return E_INVALIDARG;
+     {
+@@ -2395,9 +2682,30 @@ static HRESULT __stdcall dev_DrawPrimitiveUP(IDirect3DDevice8 *self, D3DPRIMITIV
+         }
+     }
+ 
++    hold = !softened && merge_allowed(PrimitiveType, PrimitiveCount, VertexStreamZeroStride);
++    if (hold && merge_matches(PrimitiveType, PrimitiveCount, pVertexData, VertexStreamZeroStride)) {
++        merge_add(PrimitiveType, PrimitiveCount, pVertexData, VertexStreamZeroStride);
++        merge_stats(1);
++        return S_OK;
++    }
++    merge_stats(0);
++    rhi_issue_held_draw();
++
+     topology = map_primitive_type(PrimitiveType, PrimitiveCount, &vertex_count);
+     if (vertex_count == 0) return E_INVALIDARG;
+ 
++    if (hold) {
++        UINT given, listed;
++
++        merge_shape(PrimitiveType, PrimitiveCount, &topology, &given, &listed);
++        d3d8_shaders_prepare_draw(g_device_state.vertex_shader);
++        d3d8_place_2d_draw(pVertexData, VertexStreamZeroStride, given);
++        d3d8_states_apply();
++        rhi_set_topology(topology);
++        merge_hold(PrimitiveType, PrimitiveCount, topology, pVertexData, VertexStreamZeroStride);
++        return S_OK;
++    }
++
+     /* Convert triangle fans and quad lists to triangle lists */
+     if (PrimitiveType == D3DPT_TRIANGLEFAN || PrimitiveType == D3DPT_QUADLIST) {
+         converted = convert_fan_or_quad(PrimitiveType, pVertexData,
+@@ -2607,8 +2915,10 @@ static HRESULT __stdcall dev_CreateRenderTarget(IDirect3DDevice8 *self, UINT Wid
      *ppSurface = d3d8_surface_create(img, 0, 0, Width, Height, Format,
                                       D3DPOOL_DEFAULT, D3DUSAGE_RENDERTARGET,
                                       MultiSample, NULL, 0);
@@ -499,7 +785,7 @@ index cad4d82..a2bcfd4 100644
      rhi_image_destroy(img);
      return *ppSurface ? S_OK : E_OUTOFMEMORY;
  }
-@@ -2681,8 +2743,10 @@ static HRESULT __stdcall dev_CreateDepthStencilSurface(IDirect3DDevice8 *self, U
+@@ -2681,8 +2991,10 @@ static HRESULT __stdcall dev_CreateDepthStencilSurface(IDirect3DDevice8 *self, U
      *ppSurface = d3d8_surface_create(img, 0, 0, Width, Height, surface_format,
                                       D3DPOOL_DEFAULT, D3DUSAGE_DEPTHSTENCIL,
                                       MultiSample, NULL, 0);
@@ -511,7 +797,7 @@ index cad4d82..a2bcfd4 100644
      rhi_image_destroy(img);
      return *ppSurface ? S_OK : E_OUTOFMEMORY;
  }
-@@ -2771,6 +2835,7 @@ static HRESULT __stdcall dev_SetRenderTarget(IDirect3DDevice8 *self, IDirect3DSu
+@@ -2771,6 +3083,7 @@ static HRESULT __stdcall dev_SetRenderTarget(IDirect3DDevice8 *self, IDirect3DSu
      if (g_cur_ds) IDirect3DSurface8_Release(&g_cur_ds->iface);
      g_cur_rt = rt;
      g_cur_ds = ds;
@@ -519,7 +805,7 @@ index cad4d82..a2bcfd4 100644
  
      rtv = rt ? rt->rtv : g_device_state.rhi_default_rtv;
      dsv = ds ? ds->dsv : NULL;
-@@ -2779,6 +2844,11 @@ static HRESULT __stdcall dev_SetRenderTarget(IDirect3DDevice8 *self, IDirect3DSu
+@@ -2779,6 +3092,11 @@ static HRESULT __stdcall dev_SetRenderTarget(IDirect3DDevice8 *self, IDirect3DSu
      return S_OK;
  }
  
@@ -531,7 +817,46 @@ index cad4d82..a2bcfd4 100644
  static HRESULT __stdcall dev_GetRenderTarget(IDirect3DDevice8 *self, IDirect3DSurface8 **ppRenderTarget)
  {
      (void)self;
-@@ -3652,6 +3722,7 @@ void xbox_D3D8InterpPresent(void)
+@@ -3407,7 +3725,11 @@ static HRESULT __stdcall dev_GetViewport(IDirect3DDevice8 *self, D3DVIEWPORT8 *p
+ static HRESULT __stdcall dev_SetMaterial(IDirect3DDevice8 *self, const D3DMATERIAL8 *pMaterial)
+ {
+     (void)self;
+-    if (pMaterial) g_device_state.material = *pMaterial;
++    if (pMaterial) {
++        if (memcmp(&g_device_state.material, pMaterial, sizeof *pMaterial) != 0)
++            g_state_version++;
++        g_device_state.material = *pMaterial;
++    }
+     return S_OK;
+ }
+ 
+@@ -3421,7 +3743,11 @@ static HRESULT __stdcall dev_GetMaterial(IDirect3DDevice8 *self, D3DMATERIAL8 *p
+ static HRESULT __stdcall dev_SetLight(IDirect3DDevice8 *self, DWORD Index, const D3DLIGHT8 *pLight)
+ {
+     (void)self;
+-    if (Index < MAX_LIGHTS && pLight) g_device_state.lights[Index] = *pLight;
++    if (Index < MAX_LIGHTS && pLight) {
++        if (memcmp(&g_device_state.lights[Index], pLight, sizeof *pLight) != 0)
++            g_state_version++;
++        g_device_state.lights[Index] = *pLight;
++    }
+     return S_OK;
+ }
+ 
+@@ -3435,7 +3761,11 @@ static HRESULT __stdcall dev_GetLight(IDirect3DDevice8 *self, DWORD Index, D3DLI
+ static HRESULT __stdcall dev_LightEnable(IDirect3DDevice8 *self, DWORD Index, BOOL Enable)
+ {
+     (void)self;
+-    if (Index < MAX_LIGHTS) g_device_state.light_enable[Index] = Enable;
++    if (Index < MAX_LIGHTS) {
++        if (g_device_state.light_enable[Index] != Enable)
++            g_state_version++;
++        g_device_state.light_enable[Index] = Enable;
++    }
+     return S_OK;
+ }
+ 
+@@ -3652,6 +3982,7 @@ void xbox_D3D8InterpPresent(void)
      if (!g_interp_on)
          return;
      follow_vrr();
@@ -539,7 +864,7 @@ index cad4d82..a2bcfd4 100644
      present_scene();
      rhi_present(g_present_interval);
  }
-@@ -3672,6 +3743,105 @@ void xbox_D3D8InterpEnd(void)
+@@ -3672,6 +4003,105 @@ void xbox_D3D8InterpEnd(void)
      g_interp_on = FALSE;
  }
  
@@ -645,7 +970,7 @@ index cad4d82..a2bcfd4 100644
  /* ================================================================
   * Vtable
   * ================================================================ */
-@@ -3780,6 +3950,7 @@ static HRESULT __stdcall d3d8_CreateDevice(IDirect3D8 *self, UINT Adapter, DWORD
+@@ -3780,6 +4210,7 @@ static HRESULT __stdcall d3d8_CreateDevice(IDirect3D8 *self, UINT Adapter, DWORD
  
      if (!pPP || !ppDevice) return E_INVALIDARG;
  
@@ -653,7 +978,7 @@ index cad4d82..a2bcfd4 100644
      memset(&g_device_state, 0, sizeof(g_device_state));
      g_device_state.ref_count = 1;
  
-@@ -3808,6 +3979,7 @@ static HRESULT __stdcall d3d8_CreateDevice(IDirect3D8 *self, UINT Adapter, DWORD
+@@ -3808,6 +4239,7 @@ static HRESULT __stdcall d3d8_CreateDevice(IDirect3D8 *self, UINT Adapter, DWORD
          return E_FAIL;
      }
      g_cur_ds = g_auto_ds;
@@ -1781,10 +2106,10 @@ index 6fef809..6c96d14 100644
      rd.scissor = scissor ? 1 : 0;
 diff --git a/src/d3d/d3d8_texreplace.c b/src/d3d/d3d8_texreplace.c
 new file mode 100644
-index 0000000..f7963cf
+index 0000000..0e19710
 --- /dev/null
 +++ b/src/d3d/d3d8_texreplace.c
-@@ -0,0 +1,1058 @@
+@@ -0,0 +1,1061 @@
 +/*
 + * d3d8_texreplace.c -- dumping a title's textures, and drawing replacements.
 + *
@@ -2716,7 +3041,10 @@ index 0000000..f7963cf
 +        return;
 +    }
 +    live_add(tex);
-+    if (!g_dump && !g_load) {
++    /* Nothing to look up while no pack has a picture: hashing level 0 on
++     * every upload then only costs time (a movie texture is uploaded 30
++     * times a second). apply_all hashes these once a rescan finds one. */
++    if (!g_dump && (!g_load || !g_index_count)) {
 +        tex->rep_key = 0;                     /* hashed if loading is switched on */
 +        restore_own(tex);
 +        return;
@@ -2844,10 +3172,20 @@ index 0000000..f7963cf
 +    apply_all();
 +}
 diff --git a/src/d3d/d3d8_vsh.c b/src/d3d/d3d8_vsh.c
-index 558df2c..bebaeb0 100644
+index 558df2c..31d117f 100644
 --- a/src/d3d/d3d8_vsh.c
 +++ b/src/d3d/d3d8_vsh.c
-@@ -994,10 +994,21 @@ int d3d8_vsh_generate_hlsl(const NV2AVshProgram *program,
+@@ -67,6 +67,9 @@ static uint16_t       g_vsh_vdata_fed;     /* the mask g_vsh_vdata.fed holds */
+ 
+ /* Constant registers (192 float4) */
+ static NV2AVSConstants g_vsh_constants;
++/* Counts changes of value in what every program reads besides its vertices:
++ * the constants, the screen-space undo and the current input values. */
++static unsigned long g_vsh_version;
+ static BOOL g_vsh_constants_dirty = TRUE;
+ 
+ /* Constant buffer for VS constants */
+@@ -994,10 +997,21 @@ int d3d8_vsh_generate_hlsl(const NV2AVshProgram *program,
       * triangle -- three vertices at z = 0 under a projection with w = z --
       * filled the screen's top-right quarter from the centre outwards, one
       * flat colour. Such a vertex is now dropped (all zero), so a triangle of
@@ -2870,7 +3208,25 @@ index 558df2c..bebaeb0 100644
          "        float xboxW = oPos.w;\n"
          "        oPos -= xboxScreenspaceOffset;\n"
          "        oPos /= xboxScreenspaceScale;\n"
-@@ -1889,6 +1900,32 @@ void d3d8_vsh_set_constant(int start_reg, const float *data, int count)
+@@ -1860,6 +1874,9 @@ void d3d8_vsh_set_constant(int start_reg, const float *data, int count)
+     if (end_reg > NV2A_VS_MAX_CONSTANTS)
+         end_reg = NV2A_VS_MAX_CONSTANTS;
+ 
++    if (end_reg > start_reg && memcmp(g_vsh_constants.c[start_reg], data,
++                                      (size_t)(end_reg - start_reg) * 4 * sizeof(float)) != 0)
++        g_vsh_version++;
+     for (int i = start_reg; i < end_reg; i++) {
+         int src_offset = (i - start_reg) * 4;
+         g_vsh_constants.c[i][0] = data[src_offset + 0];
+@@ -1874,6 +1891,7 @@ void d3d8_vsh_set_constant(int start_reg, const float *data, int count)
+         g_vsh_constants_dirty = TRUE;
+         return;
+     }
++    g_vsh_version++;
+     hp = hor_plus_factor();
+     if (hp != 1.0f && !g_hor_plus_claimed) {
+         int reg = d3d8_vsh_hor_plus_reg();
+@@ -1889,6 +1907,32 @@ void d3d8_vsh_set_constant(int start_reg, const float *data, int count)
      g_vsh_constants_dirty = TRUE;
  }
  
@@ -2903,7 +3259,7 @@ index 558df2c..bebaeb0 100644
  HRESULT d3d8_vsh_set_declaration(DWORD handle, const D3D8VshInput *inputs, int count)
  {
      int slot;
-@@ -1906,9 +1943,7 @@ HRESULT d3d8_vsh_set_declaration(DWORD handle, const D3D8VshInput *inputs, int c
+@@ -1906,9 +1950,7 @@ HRESULT d3d8_vsh_set_declaration(DWORD handle, const D3D8VshInput *inputs, int c
      vsh->decl_count = count;
      if (count)
          memcpy(vsh->decl, inputs, (size_t)count * sizeof(*inputs));
@@ -2914,6 +3270,71 @@ index 558df2c..bebaeb0 100644
      return S_OK;
  }
  
+@@ -1931,6 +1973,10 @@ void d3d8_vsh_set_screenspace(const float scale[4], const float offset[4])
+ {
+     if (!scale || !offset)
+         return;
++    if (memcmp(g_vsh_screen.scale, scale, sizeof(g_vsh_screen.scale)) != 0 ||
++        memcmp(g_vsh_screen.offset, offset, sizeof(g_vsh_screen.offset)) != 0 ||
++        g_vsh_screen.enable[0] != 1.0f)
++        g_vsh_version++;
+     memcpy(g_vsh_screen.scale, scale, sizeof(g_vsh_screen.scale));
+     memcpy(g_vsh_screen.offset, offset, sizeof(g_vsh_screen.offset));
+     g_vsh_screen.enable[0] = 1.0f;
+@@ -1976,6 +2022,7 @@ void d3d8_vsh_set_vertex_data(int reg, const float value[4])
+     if (memcmp(g_vsh_vdata.value[reg], value, sizeof(g_vsh_vdata.value[reg])) == 0)
+         return;
+     memcpy(g_vsh_vdata.value[reg], value, sizeof(g_vsh_vdata.value[reg]));
++    g_vsh_version++;
+     g_vsh_vdata_dirty = TRUE;
+ }
+ 
+@@ -1989,6 +2036,23 @@ void d3d8_vsh_clear_screenspace(void)
+ {
+     memset(&g_vsh_screen, 0, sizeof(g_vsh_screen));
+     g_vsh_screen_dirty = TRUE;
++    g_vsh_version++;
++}
++
++void d3d8_vsh_draw_key(DWORD handle, D3D8VshDrawKey *key)
++{
++    int slot = (int)(handle - 0x10000);
++
++    memset(key, 0, sizeof *key);
++    key->version = g_vsh_version;
++    key->zoom = camera_zoom();
++    key->hor_plus = d3d8_vsh_hor_plus_for_draw();
++    if (d3d8_vsh_is_programmable(handle) && slot < NV2A_VS_MAX_SLOTS && g_vsh_slots[slot].in_use) {
++        key->program = g_vsh_slots[slot].hash;
++        key->length = g_vsh_slots[slot].length;
++        key->decl_count = g_vsh_slots[slot].decl_count;
++        key->decl_hash = g_vsh_slots[slot].decl_hash;
++    }
+ }
+ 
+ BOOL d3d8_vsh_get_slot(int slot, DWORD *handle, const DWORD **microcode,
+diff --git a/src/d3d/d3d8_vsh.h b/src/d3d/d3d8_vsh.h
+index c041f74..d78d5de 100644
+--- a/src/d3d/d3d8_vsh.h
++++ b/src/d3d/d3d8_vsh.h
+@@ -246,6 +246,17 @@ void d3d8_vsh_clear_screenspace(void);
+  * capture's snapshot.
+  */
+ void d3d8_vsh_set_vertex_data(int reg, const float value[4]);
++
++/* What d3d8_vsh_prepare_draw would set up for `handle`, beyond the render
++ * states: two draws with equal keys get the same program, layout, constants
++ * and input values. Compared with memcmp; the padding is zeroed. */
++typedef struct {
++    unsigned long version;                  /* constants, screen space, input values */
++    uint32_t      program, decl_hash;
++    int           length, decl_count;
++    float         zoom, hor_plus;
++} D3D8VshDrawKey;
++void d3d8_vsh_draw_key(DWORD handle, D3D8VshDrawKey *key);
+ void d3d8_vsh_get_vertex_data(int reg, float value[4]);
+ 
+ /**
 diff --git a/src/d3d/d3d8_xbox.h b/src/d3d/d3d8_xbox.h
 index 2ac1e91..42d3541 100644
 --- a/src/d3d/d3d8_xbox.h
@@ -2990,10 +3411,79 @@ index 2ac1e91..42d3541 100644
   * scissors only spare drawing while it holds -- its frames come out the
   * same without them, as with TimeSplitters 2's doorway rectangles in play
 diff --git a/src/d3d/rhi.c b/src/d3d/rhi.c
-index 40c818f..49bb6db 100644
+index 40c818f..c89b523 100644
 --- a/src/d3d/rhi.c
 +++ b/src/d3d/rhi.c
-@@ -127,6 +127,16 @@ int rhi_select_backend(const char *name)
+@@ -1,9 +1,9 @@
+ /**
+  * rhi.c -- forwards rhi.h to the backend in use (rhi_backend.h).
+  *
+- * Deliberately nothing but forwarding: the one place a call from the
+- * renderer meets the backend table, so a breakpoint here sees every GPU
+- * call either backend makes.
++ * Little but forwarding: the one place a call from the renderer meets the
++ * backend table, so a breakpoint here sees every GPU call either backend
++ * makes. The one thing it adds is the held draw (rhi_hold_draw).
+  */
+ 
+ #include "rhi_backend.h"
+@@ -13,6 +13,13 @@
+ #include <stdlib.h>
+ #include <string.h>
+ 
++#if defined(_WIN32)
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <windows.h>
++#endif
++
+ /* The build's default: Direct3D 11 on Windows, Metal alone on a Mac that has
+  * it, Vulkan everywhere else, and nothing in a build that has none -- then
+  * rhi_device_create fails and says why. A title may name its own (its
+@@ -58,6 +65,41 @@ static const RhiBackend *const g_backends[] = {
+     NULL
+ };
+ 
++/* The held draw (rhi_hold_draw, rhi.h): issued before any call below that
++ * could change what it draws or where it falls in the GPU's order. */
++static void (*g_held)(void);
++static unsigned long g_held_thread;
++static RhiView *g_bound_textures[16];       /* what rhi_set_textures last bound */
++
++static unsigned long this_thread(void)
++{
++#if defined(_WIN32)
++    return GetCurrentThreadId();
++#else
++    return 1;
++#endif
++}
++
++void rhi_hold_draw(void (*issue)(void))
++{
++    g_held_thread = this_thread();
++    g_held = issue;
++}
++
++void rhi_issue_held_draw(void)
++{
++    void (*issue)(void) = g_held;
++
++    if (!issue)
++        return;
++    g_held = NULL;                          /* it draws through here itself */
++    issue();
++}
++
++/* A call from a thread that does not draw was never in order with the draws,
++ * and must not make one from there. */
++#define SETTLE() do { if (g_held && this_thread() == g_held_thread) rhi_issue_held_draw(); } while (0)
++
+ static int  (*g_rhi_wait_begin)(void);
+ static void (*g_rhi_wait_end)(int);
+ 
+@@ -127,6 +169,16 @@ int rhi_select_backend(const char *name)
  
  const char *rhi_backend_name(void) { return g_rhi ? g_rhi->name : "none"; }
  
@@ -3010,11 +3500,17 @@ index 40c818f..49bb6db 100644
  /* A backend that was asked for and cannot start (no loader, no Vulkan 1.3
   * device, no shader compiler) gives way to the default, said once, rather
   * than leaving the title with no picture at all. */
-@@ -160,7 +170,27 @@ void     rhi_device_destroy(void)                      { if (g_rhi) g_rhi->devic
+@@ -156,44 +208,70 @@ started:
+     fflush(stderr);
+     return 0;
+ }
+-void     rhi_device_destroy(void)                      { if (g_rhi) g_rhi->device_destroy(); }
++void     rhi_device_destroy(void)                      { g_held = NULL; if (g_rhi) g_rhi->device_destroy(); }
  int      rhi_device_ready(void)                        { return g_rhi && g_rhi->device_ready(); }
  RhiView *rhi_swapchain_view(void)                      { return g_rhi ? g_rhi->swapchain_view() : NULL; }
- int      rhi_swapchain_resize(uint32_t w, uint32_t h)  { return g_rhi ? g_rhi->swapchain_resize(w, h) : -1; }
+-int      rhi_swapchain_resize(uint32_t w, uint32_t h)  { return g_rhi ? g_rhi->swapchain_resize(w, h) : -1; }
 -int32_t  rhi_present(uint32_t interval)                { return g_rhi ? g_rhi->present(interval) : -1; }
++int      rhi_swapchain_resize(uint32_t w, uint32_t h)  { SETTLE(); return g_rhi ? g_rhi->swapchain_resize(w, h) : -1; }
 +/* VSync (`vsync`, RECOMP_VSYNC): every present waits for the display's
 + * refresh, whatever interval its caller asked for. Read from the settings at
 + * the first present; rhi_set_vsync changes it while the game runs. */
@@ -3030,6 +3526,7 @@ index 40c818f..49bb6db 100644
 +
 +int32_t  rhi_present(uint32_t interval)
 +{
++    rhi_issue_held_draw();
 +    return g_rhi ? g_rhi->present(rhi_vsync() ? 1u : interval) : -1;
 +}
 +int      rhi_swapchain_set_exclusive(int on)
@@ -3038,9 +3535,161 @@ index 40c818f..49bb6db 100644
 +}
  int      rhi_swapchain_readback(void *dst, uint32_t pitch, uint32_t *w, uint32_t *h)
  {
++    SETTLE();
      return g_rhi ? g_rhi->swapchain_readback(dst, pitch, w, h) : -1;
+ }
+ void     rhi_swapchain_set_vrr(int on)                 { if (g_rhi) g_rhi->swapchain_set_vrr(on); }
+ 
+ RhiBuffer *rhi_buffer_create(const RhiBufferDesc *d, const void *init) { return g_rhi->buffer_create(d, init); }
+-void  rhi_buffer_destroy(RhiBuffer *b)                  { if (b) g_rhi->buffer_destroy(b); }
+-void *rhi_buffer_map(RhiBuffer *b, uint32_t mode)       { return g_rhi->buffer_map(b, mode); }
++void  rhi_buffer_destroy(RhiBuffer *b)                  { SETTLE(); if (b) g_rhi->buffer_destroy(b); }
++void *rhi_buffer_map(RhiBuffer *b, uint32_t mode)       { SETTLE(); return g_rhi->buffer_map(b, mode); }
+ void  rhi_buffer_unmap(RhiBuffer *b)                    { g_rhi->buffer_unmap(b); }
+-void  rhi_buffer_update(RhiBuffer *b, const void *data) { g_rhi->buffer_update(b, data); }
++void  rhi_buffer_update(RhiBuffer *b, const void *data) { SETTLE(); g_rhi->buffer_update(b, data); }
+ 
+ RhiImage *rhi_image_create(const RhiImageDesc *d, const RhiSubresourceData *init) { return g_rhi->image_create(d, init); }
+ RhiImage *rhi_image_retain(RhiImage *img)                        { return img ? g_rhi->image_retain(img) : NULL; }
+-void rhi_image_destroy(RhiImage *img)                            { if (img) g_rhi->image_destroy(img); }
++void rhi_image_destroy(RhiImage *img)                            { SETTLE(); if (img) g_rhi->image_destroy(img); }
+ void rhi_image_get_desc(const RhiImage *img, RhiImageDesc *out)  { g_rhi->image_get_desc(img, out); }
+ void rhi_image_update(RhiImage *img, uint32_t sub, const RhiBox *box,
+                       const void *data, uint32_t row_pitch, uint32_t slice_pitch)
+ {
++    SETTLE();
+     g_rhi->image_update(img, sub, box, data, row_pitch, slice_pitch);
+ }
+ int rhi_image_copy(RhiImage *dst, RhiImage *src)
+ {
++    SETTLE();
+     return g_rhi->image_copy ? g_rhi->image_copy(dst, src) : -1;
+ }
+ 
+ int rhi_occlusion_begin(void)
+ {
++    SETTLE();
+     return g_rhi->occlusion_begin ? g_rhi->occlusion_begin() : -1;
+ }
+ 
+ void rhi_occlusion_end(RhiOcclusion *out)
+ {
++    SETTLE();
+     memset(out, 0, sizeof *out);
+     if (g_rhi->occlusion_end)
+         g_rhi->occlusion_end(out);
+@@ -205,11 +283,12 @@ int rhi_occlusion_result(const RhiOcclusion *t, uint64_t *samples)
+ }
+ int rhi_image_readback(RhiImage *img, uint32_t sub, void *dst, uint32_t dst_pitch)
+ {
++    SETTLE();
+     return g_rhi->image_readback(img, sub, dst, dst_pitch);
+ }
+ 
+ RhiView  *rhi_view_create(RhiImage *img, uint32_t kind, const RhiViewDesc *d) { return g_rhi->view_create(img, kind, d); }
+-void      rhi_view_destroy(RhiView *v)       { if (v) g_rhi->view_destroy(v); }
++void      rhi_view_destroy(RhiView *v)       { SETTLE(); if (v) g_rhi->view_destroy(v); }
+ RhiImage *rhi_view_image(const RhiView *v)   { return v ? g_rhi->view_image(v) : NULL; }
+ 
+ int rhi_sample_count_supported(RhiFormat f, uint32_t samples)   { return g_rhi->sample_count_supported(f, samples); }
+@@ -269,46 +348,70 @@ RhiShader *rhi_shader_create(uint32_t stage, const RhiShaderSource *src, char *e
+ {
+     return g_rhi->shader_create(stage, src, err, err_len);
+ }
+-void rhi_shader_destroy(RhiShader *s) { if (s) g_rhi->shader_destroy(s); }
++void rhi_shader_destroy(RhiShader *s) { SETTLE(); if (s) g_rhi->shader_destroy(s); }
+ RhiVertexLayout *rhi_vertex_layout_create(const RhiVertexElement *e, uint32_t n, const RhiShader *vs)
+ {
+     return g_rhi->vertex_layout_create(e, n, vs);
+ }
+-void rhi_vertex_layout_destroy(RhiVertexLayout *l) { if (l) g_rhi->vertex_layout_destroy(l); }
++void rhi_vertex_layout_destroy(RhiVertexLayout *l) { SETTLE(); if (l) g_rhi->vertex_layout_destroy(l); }
+ 
+ RhiBlendState  *rhi_blend_state_create(const RhiBlendDesc *d)   { return g_rhi->blend_state_create(d); }
+ RhiDepthState  *rhi_depth_state_create(const RhiDepthDesc *d)   { return g_rhi->depth_state_create(d); }
+ RhiRasterState *rhi_raster_state_create(const RhiRasterDesc *d) { return g_rhi->raster_state_create(d); }
+ RhiSampler     *rhi_sampler_create(const RhiSamplerDesc *d)     { return g_rhi->sampler_create(d); }
+-void rhi_blend_state_destroy(RhiBlendState *s)   { if (s) g_rhi->blend_state_destroy(s); }
+-void rhi_depth_state_destroy(RhiDepthState *s)   { if (s) g_rhi->depth_state_destroy(s); }
+-void rhi_raster_state_destroy(RhiRasterState *s) { if (s) g_rhi->raster_state_destroy(s); }
+-void rhi_sampler_destroy(RhiSampler *s)          { if (s) g_rhi->sampler_destroy(s); }
+-
+-void rhi_set_render_target(RhiView *c, RhiView *d)            { g_rhi->set_render_target(c, d); }
+-void rhi_output_save(RhiOutputState *s)                       { g_rhi->output_save(s); }
+-void rhi_output_restore(RhiOutputState *s)                    { g_rhi->output_restore(s); }
++void rhi_blend_state_destroy(RhiBlendState *s)   { SETTLE(); if (s) g_rhi->blend_state_destroy(s); }
++void rhi_depth_state_destroy(RhiDepthState *s)   { SETTLE(); if (s) g_rhi->depth_state_destroy(s); }
++void rhi_raster_state_destroy(RhiRasterState *s) { SETTLE(); if (s) g_rhi->raster_state_destroy(s); }
++void rhi_sampler_destroy(RhiSampler *s)          { SETTLE(); if (s) g_rhi->sampler_destroy(s); }
++
++void rhi_set_render_target(RhiView *c, RhiView *d)            
++{
++    SETTLE();
++    memset(g_bound_textures, 0, sizeof g_bound_textures);   /* a target bound as a texture is dropped */
++    g_rhi->set_render_target(c, d);
++}
++void rhi_output_save(RhiOutputState *s)                       { SETTLE(); g_rhi->output_save(s); }
++void rhi_output_restore(RhiOutputState *s)                    
++{
++    SETTLE();
++    memset(g_bound_textures, 0, sizeof g_bound_textures);
++    g_rhi->output_restore(s);
++}
+ int  rhi_output_color_is(const RhiOutputState *s, const RhiView *v) { return g_rhi->output_color_is(s, v); }
+-void rhi_set_viewports(uint32_t n, const RhiViewport *vps)    { g_rhi->set_viewports(n, vps); }
+-void rhi_set_scissor(const RhiRect *r)                        { g_rhi->set_scissor(r); }
+-void rhi_set_topology(uint32_t t)                             { g_rhi->set_topology(t); }
+-void rhi_set_vertex_layout(RhiVertexLayout *l)                { g_rhi->set_vertex_layout(l); }
++void rhi_set_viewports(uint32_t n, const RhiViewport *vps)    { SETTLE(); g_rhi->set_viewports(n, vps); }
++void rhi_set_scissor(const RhiRect *r)                        { SETTLE(); g_rhi->set_scissor(r); }
++void rhi_set_topology(uint32_t t)                             { SETTLE(); g_rhi->set_topology(t); }
++void rhi_set_vertex_layout(RhiVertexLayout *l)                { SETTLE(); g_rhi->set_vertex_layout(l); }
+ void rhi_set_vertex_buffer(uint32_t slot, RhiBuffer *b, uint32_t stride, uint32_t offset)
+ {
++    SETTLE();
+     g_rhi->set_vertex_buffer(slot, b, stride, offset);
+ }
+-void rhi_set_index_buffer(RhiBuffer *b, uint32_t bits, uint32_t offset) { g_rhi->set_index_buffer(b, bits, offset); }
+-void rhi_set_shader(uint32_t stage, RhiShader *s)             { g_rhi->set_shader(stage, s); }
++void rhi_set_index_buffer(RhiBuffer *b, uint32_t bits, uint32_t offset) { SETTLE(); g_rhi->set_index_buffer(b, bits, offset); }
++void rhi_set_shader(uint32_t stage, RhiShader *s)             { SETTLE(); g_rhi->set_shader(stage, s); }
+ void rhi_set_uniform_buffers(uint32_t stage, uint32_t slot, uint32_t n, RhiBuffer *const *b)
+ {
++    SETTLE();
+     g_rhi->set_uniform_buffers(stage, slot, n, b);
+ }
+-void rhi_set_textures(uint32_t slot, uint32_t n, RhiView *const *v)     { g_rhi->set_textures(slot, n, v); }
+-void rhi_set_samplers(uint32_t slot, uint32_t n, RhiSampler *const *s)  { g_rhi->set_samplers(slot, n, s); }
+-void rhi_set_blend_state(RhiBlendState *s, const float f[4], uint32_t mask) { g_rhi->set_blend_state(s, f, mask); }
+-void rhi_set_depth_state(RhiDepthState *s, uint32_t ref)      { g_rhi->set_depth_state(s, ref); }
+-void rhi_set_raster_state(RhiRasterState *s)                  { g_rhi->set_raster_state(s); }
+-void rhi_draw(uint32_t n, uint32_t first)                     { g_rhi->draw(n, first); }
+-void rhi_draw_indexed(uint32_t n, uint32_t first, int32_t base) { g_rhi->draw_indexed(n, first, base); }
+-void rhi_clear_color(RhiView *v, const float rgba[4])         { g_rhi->clear_color(v, rgba); }
+-void rhi_clear_depth(RhiView *v, uint32_t flags, float z, uint8_t s) { g_rhi->clear_depth(v, flags, z, s); }
++void rhi_set_textures(uint32_t slot, uint32_t n, RhiView *const *v)
++{
++    uint32_t i;
++
++    /* The same textures again do not end a held draw: a title sets them
++     * before every draw. */
++    if (g_held && slot + n <= 16 && memcmp(&g_bound_textures[slot], v, n * sizeof *v) == 0)
++        return;
++    SETTLE();
++    for (i = 0; i < n && slot + i < 16; i++)
++        g_bound_textures[slot + i] = v[i];
++    g_rhi->set_textures(slot, n, v);
++}
++void rhi_set_samplers(uint32_t slot, uint32_t n, RhiSampler *const *s)  { SETTLE(); g_rhi->set_samplers(slot, n, s); }
++void rhi_set_blend_state(RhiBlendState *s, const float f[4], uint32_t mask) { SETTLE(); g_rhi->set_blend_state(s, f, mask); }
++void rhi_set_depth_state(RhiDepthState *s, uint32_t ref)      { SETTLE(); g_rhi->set_depth_state(s, ref); }
++void rhi_set_raster_state(RhiRasterState *s)                  { SETTLE(); g_rhi->set_raster_state(s); }
++void rhi_draw(uint32_t n, uint32_t first)                     { SETTLE(); g_rhi->draw(n, first); }
++void rhi_draw_indexed(uint32_t n, uint32_t first, int32_t base) { SETTLE(); g_rhi->draw_indexed(n, first, base); }
++void rhi_clear_color(RhiView *v, const float rgba[4])         { SETTLE(); g_rhi->clear_color(v, rgba); }
++void rhi_clear_depth(RhiView *v, uint32_t flags, float z, uint8_t s) { SETTLE(); g_rhi->clear_depth(v, flags, z, s); }
 diff --git a/src/d3d/rhi.h b/src/d3d/rhi.h
-index a74e1c2..ac3e771 100644
+index a74e1c2..9d3f816 100644
 --- a/src/d3d/rhi.h
 +++ b/src/d3d/rhi.h
 @@ -350,6 +350,9 @@ void        rhi_set_wait_hooks(int (*begin)(void), void (*end)(int));
@@ -3067,6 +3716,21 @@ index a74e1c2..ac3e771 100644
  /* The swap chain's back buffer as the next present will show it, as RGBA8
   * rows at dst_pitch, whatever the swap chain's own format (a BGRA swap
   * chain is swizzled on the way). dst NULL only reports the size. 0 on
+@@ -471,6 +481,14 @@ void rhi_set_depth_state(RhiDepthState *s, uint32_t stencil_ref);
+ void rhi_set_raster_state(RhiRasterState *s);
+ void rhi_draw(uint32_t vertex_count, uint32_t first_vertex);
+ void rhi_draw_indexed(uint32_t index_count, uint32_t first_index, int32_t base_vertex);
++
++/* A draw set up but not yet issued, so that the next one can be added to it
++ * (dev_DrawPrimitiveUP). `issue` is called once, before anything that would
++ * change its state, its resources or its place in the order: every set, map,
++ * update, copy, clear, draw, readback and present. Only the same textures
++ * bound again leave it held. rhi_issue_held_draw issues it now. */
++void rhi_hold_draw(void (*issue)(void));
++void rhi_issue_held_draw(void);
+ void rhi_clear_color(RhiView *v, const float rgba[4]);
+ void rhi_clear_depth(RhiView *v, uint32_t flags, float depth, uint8_t stencil);
+ 
 diff --git a/src/d3d/rhi_backend.h b/src/d3d/rhi_backend.h
 index 7b6ac8a..afcfbd2 100644
 --- a/src/d3d/rhi_backend.h
@@ -3379,7 +4043,7 @@ index 6f59227..9d2e9f7 100644
      capture(slot, pcm, bytes, sample_rate, channels, bits_per_sample);
      ++submitted_buffers;
 diff --git a/src/hle/hle_d3d8.c b/src/hle/hle_d3d8.c
-index 317ad79..7027051 100644
+index 317ad79..93cfc8d 100644
 --- a/src/hle/hle_d3d8.c
 +++ b/src/hle/hle_d3d8.c
 @@ -326,7 +326,9 @@ static int shadow_requested(void)
@@ -3547,7 +4211,61 @@ index 317ad79..7027051 100644
  static D3DVIEWPORT8 g_title_viewport;
  static int          g_title_viewport_set;
  static int          g_host_viewport_mode = -1;   /* 0 the title's, 1 whole target */
-@@ -1703,6 +1760,13 @@ void hle_d3d8_push_arrays_off(void);
+@@ -1375,6 +1432,45 @@ void xbox_D3D8SetViewModelZoom(float k, float cx, float cy)
+     shadow_viewport_constants(&g_constants_viewport);
+ }
+ 
++/* The title's scissors (D3DDevice_SetScissors), and whether the host has the
++ * title's viewport as its scissor instead. */
++static UINT    g_title_scissor_count;
++static int     g_viewport_is_scissor;
++
++/* On the Xbox nothing is drawn outside the viewport, whatever made the
++ * positions: without scissors, the viewport is the rectangle drawing is
++ * clipped to. A program's positions are already in screen space, so its
++ * draws get the whole target as their host viewport and lost that clip. They
++ * get the title's viewport as a scissor here, unless the title set scissors
++ * of its own. DDR Ultramix 2 clips its menus this way: Challenge Mode's rules
++ * scroll inside a viewport of 270x111, and ran over the heading above it.
++ * RECOMP_VIEWPORT_CLIP=0 leaves the clip out, to compare. */
++static void shadow_clip_to_viewport(int whole_target)
++{
++    static int on = -1;
++    const D3DVIEWPORT8 *vp = &g_title_viewport;
++    int clip;
++
++    if (on < 0)
++        on = xbox_EnvSwitch("RECOMP_VIEWPORT_CLIP", 1);
++    if (g_title_scissor_count)
++        return;                              /* the host has the title's own */
++    clip = on && whole_target && g_title_viewport_set &&
++           (vp->X || vp->Y || vp->Width < g_target_width || vp->Height < g_target_height);
++    if (clip) {
++        D3DRECT rect;
++
++        rect.x1 = (LONG)vp->X;
++        rect.y1 = (LONG)vp->Y;
++        rect.x2 = (LONG)(vp->X + vp->Width);
++        rect.y2 = (LONG)(vp->Y + vp->Height);
++        host_SetScissors(1, FALSE, &rect);
++    } else if (g_viewport_is_scissor) {
++        host_SetScissors(0, FALSE, NULL);
++    }
++    g_viewport_is_scissor = clip;
++}
++
+ static void shadow_use_viewport(int whole_target)
+ {
+     D3DVIEWPORT8 vp;
+@@ -1382,6 +1478,7 @@ static void shadow_use_viewport(int whole_target)
+     if (g_host_viewport_mode == whole_target)
+         return;
+     g_host_viewport_mode = whole_target;
++    shadow_clip_to_viewport(whole_target);
+     if (!whole_target && g_title_viewport_set) {
+         vp = g_title_viewport;
+     } else {
+@@ -1703,6 +1800,13 @@ void hle_d3d8_push_arrays_off(void);
  
  static int g_pushed_active;              /* below, with the pushed programs */
  
@@ -3561,7 +4279,7 @@ index 317ad79..7027051 100644
  /* The program address the selected shader runs from (SHADOW_PROGRAM_SLOTS for
   * a shader with a program of its own), and how often a load there changed
   * the running program (D3DDevice_LoadVertexShaderProgram). */
-@@ -2578,12 +2642,19 @@ int hle_d3d8_dump_back_buffer(const char *path)
+@@ -2578,12 +2682,19 @@ int hle_d3d8_dump_back_buffer(const char *path)
   * says where it lives. */
  static void ram_dump_at_swap(void)
  {
@@ -3583,7 +4301,7 @@ index 317ad79..7027051 100644
      if (!prefix || !*prefix)
          return;
      if (!parsed) {
-@@ -3555,6 +3626,8 @@ static DWORD g_last_frame_end;
+@@ -3555,6 +3666,8 @@ static DWORD g_last_frame_end;
  
  static void frame_end_shadow(void)
  {
@@ -3592,7 +4310,7 @@ index 317ad79..7027051 100644
      if (g_shadow) {
          DWORD now = GetTickCount();
          DWORD thread = GetCurrentThreadId();
-@@ -3793,6 +3866,20 @@ HLE_EXPORT(D3DDevice_Swap)
+@@ -3793,6 +3906,20 @@ HLE_EXPORT(D3DDevice_Swap)
      /* Counted before anything else here runs, so RECOMP_FPS means the same
       * thing whatever is switched on below. */
      xbox_FpsCountSwap();
@@ -3613,7 +4331,7 @@ index 317ad79..7027051 100644
      if (g_backbuffer_va)
          note_framebuffer_phys(HLE_MEM32(g_backbuffer_va + 4));
      cpu_frame_note(g_backbuffer_va);
-@@ -3823,6 +3910,9 @@ HLE_EXPORT(D3DDevice_Swap)
+@@ -3823,6 +3950,9 @@ HLE_EXPORT(D3DDevice_Swap)
      }
      run_swap_callback();
      frame_end_shadow();
@@ -3623,7 +4341,7 @@ index 317ad79..7027051 100644
  }
  
  /* HRESULT D3DDevice_Present(const RECT *src, const RECT *dst,
-@@ -3853,6 +3943,8 @@ HLE_EXPORT(D3DDevice_Present)
+@@ -3853,6 +3983,8 @@ HLE_EXPORT(D3DDevice_Present)
      }
  
      xbox_FpsCountSwap();
@@ -3632,7 +4350,7 @@ index 317ad79..7027051 100644
      if (g_backbuffer_va)
          note_framebuffer_phys(HLE_MEM32(g_backbuffer_va + 4));
      cpu_frame_note(g_backbuffer_va);
-@@ -3871,6 +3963,7 @@ HLE_EXPORT(D3DDevice_Present)
+@@ -3871,6 +4003,7 @@ HLE_EXPORT(D3DDevice_Present)
          g_swap_timed++;
      }
      frame_end_shadow();
@@ -3640,7 +4358,7 @@ index 317ad79..7027051 100644
  }
  
  /* The XDK keeps the declaration it parsed in the shader object itself:
-@@ -5498,11 +5591,13 @@ HLE_EXPORT(D3DDevice_LightEnable)
+@@ -5498,11 +5631,13 @@ HLE_EXPORT(D3DDevice_LightEnable)
   * Four DWORDs and two floats on both, so it is copied whole. */
  HLE_EXPORT(D3DDevice_SetViewport)
  {
@@ -3656,7 +4374,17 @@ index 317ad79..7027051 100644
          /* Every distinct viewport the title sets, once, with its caller:
           * where a title computes the rectangle it draws its 3D into. */
          static struct { uint32_t x, y, w, h, from; } seenvp[64];
-@@ -5735,8 +5830,16 @@ static int shadow_maps_on(void)
+@@ -5604,6 +5739,9 @@ HLE_EXPORT(D3DDevice_SetScissors)
+         else
+             n = 0;
+         host_SetScissors(n, exclusive != 0, rect);
++        g_title_scissor_count = n;
++        g_viewport_is_scissor = 0;
++        g_host_viewport_mode = -1;           /* without any, the viewport clips again */
+     }
+ }
+ 
+@@ -5735,8 +5873,16 @@ static int shadow_maps_on(void)
  /* Depth formats a title can render into and then sample: a shadow map. */
  static int is_depth_format(uint32_t fmt)
  {
@@ -3674,7 +4402,7 @@ index 317ad79..7027051 100644
  }
  
  /* The guest texture a surface belongs to, if it is a 2D depth-format
-@@ -6262,17 +6365,35 @@ HLE_ORIGINAL(D3DDevice_GetDisplayFieldStatus);
+@@ -6262,17 +6408,35 @@ HLE_ORIGINAL(D3DDevice_GetDisplayFieldStatus);
   * packets and waited on them for good, after the logos.
   *
   * The body still runs, for the count and for a progressive mode; an
@@ -3778,7 +4506,7 @@ index 272e920..df56667 100644
          uint32_t base = hle_var_D3D_g_DeferredTextureState + (uint32_t)(s * STAGE_SIZE * 4);
  
 diff --git a/src/hle/hle_d3d8_texture.c b/src/hle/hle_d3d8_texture.c
-index a32ab38..a3f6fad 100644
+index a32ab38..33eb9e9 100644
 --- a/src/hle/hle_d3d8_texture.c
 +++ b/src/hle/hle_d3d8_texture.c
 @@ -319,7 +319,10 @@ static int read_layout(uint32_t va, texture_layout *t)
@@ -3793,6 +4521,46 @@ index a32ab38..a3f6fad 100644
          g_skip_format++;
          return 0;
      }
+@@ -401,17 +404,33 @@ static uint32_t level0_checksum(const texture_layout *t)
+         return h;
+     }
+     {
+-        uint64_t h = 0x9E3779B97F4A7C15ull, w;
++        /* Four independent chains over interleaved words, so the multiplies
++         * overlap instead of each waiting on the last: one chain was bound
++         * by its latency (~1.6 bytes a cycle), ~1.6% of Ultramix 2's main
++         * thread on music select, where the movie texture is hashed every
++         * few frames. Only ever compared with itself, so the values may
++         * change. */
++        uint64_t h0 = 0x9E3779B97F4A7C15ull, h1 = 0xC2B2AE3D27D4EB4Full;
++        uint64_t h2 = 0x165667B19E3779F9ull, h3 = 0x27D4EB2F165667C5ull, w;
+         uint32_t n = t->bytes, i;
+ 
+-        for (i = 0; i + 8 <= n; i += 8) {
++        for (i = 0; i + 32 <= n; i += 32) {
++            memcpy(&w, p + i, 8);      h0 = (h0 ^ w) * 0x100000001B3ull; h0 ^= h0 >> 29;
++            memcpy(&w, p + i + 8, 8);  h1 = (h1 ^ w) * 0x100000001B3ull; h1 ^= h1 >> 29;
++            memcpy(&w, p + i + 16, 8); h2 = (h2 ^ w) * 0x100000001B3ull; h2 ^= h2 >> 29;
++            memcpy(&w, p + i + 24, 8); h3 = (h3 ^ w) * 0x100000001B3ull; h3 ^= h3 >> 29;
++        }
++        h0 = (h0 ^ (h1 * 0x9E3779B97F4A7C15ull)) * 0x100000001B3ull;
++        h0 = (h0 ^ (h2 * 0xC2B2AE3D27D4EB4Full)) * 0x100000001B3ull;
++        h0 = (h0 ^ (h3 * 0x165667B19E3779F9ull)) * 0x100000001B3ull;
++        for (; i + 8 <= n; i += 8) {
+             memcpy(&w, p + i, 8);
+-            h = (h ^ w) * 0x100000001B3ull;
+-            h ^= h >> 29;
++            h0 = (h0 ^ w) * 0x100000001B3ull;
++            h0 ^= h0 >> 29;
+         }
+         for (; i < n; i++)
+-            h = (h ^ p[i]) * 0x100000001B3ull;
+-        return (uint32_t)(h ^ (h >> 32));
++            h0 = (h0 ^ p[i]) * 0x100000001B3ull;
++        return (uint32_t)(h0 ^ (h0 >> 32));
+     }
+ }
+ 
 diff --git a/src/hle/hle_d3d8_vertex.c b/src/hle/hle_d3d8_vertex.c
 index 3f21de5..d81bbbc 100644
 --- a/src/hle/hle_d3d8_vertex.c
@@ -3914,7 +4682,7 @@ index 3f21de5..d81bbbc 100644
          on = xbox_EnvSwitch("RECOMP_HLE_D3D8_PB_SYNC_WAITS", 1);
      if (on && !g_hle_original_depth && hle_d3d8_pb_inline_on()) {
 diff --git a/src/hle/hle_dsound.c b/src/hle/hle_dsound.c
-index b25cdb3..19e22ee 100644
+index b25cdb3..fae2b43 100644
 --- a/src/hle/hle_dsound.c
 +++ b/src/hle/hle_dsound.c
 @@ -56,6 +56,7 @@ HLE_GROUP(audio)
@@ -3939,19 +4707,26 @@ index b25cdb3..19e22ee 100644
  } Buffer;
  
  /* SetNotificationPositions: { dwOffset, hEventNotify } pairs, kept apart from
-@@ -576,8 +584,9 @@ static void notify_stop(Buffer *b, uint64_t now, int stop)
+@@ -576,8 +584,16 @@ static void notify_stop(Buffer *b, uint64_t now, int stop)
      }
  }
  
 -/* Send the samples the output clock has consumed since the last pump. */
 -static void pump(Buffer *b, uint64_t now)
++static HleDsoundPcmFilter volatile g_pcm_filter;
++
++void hle_dsound_set_pcm_filter(HleDsoundPcmFilter filter)
++{
++    g_pcm_filter = filter;
++}
++
 +/* Send the samples the output clock has consumed since the last pump, if
 + * at least `min_ms` have passed. */
 +static void pump_after(Buffer *b, uint64_t now, uint64_t min_ms)
  {
      RecompDsoundBufferModel *out = &b->output_model;
      uint32_t channels, bits, offset = 0u, bytes;
-@@ -585,7 +594,7 @@ static void pump(Buffer *b, uint64_t now)
+@@ -585,7 +601,7 @@ static void pump(Buffer *b, uint64_t now)
      static uint8_t pcm[80000];
  
      if (!b->output || !out->playing || now <= out->last_ms ||
@@ -3960,7 +4735,29 @@ index b25cdb3..19e22ee 100644
          return;
      if (b->data - b->region != setting(b->iface, SET_DATA) ||
          b->whole != setting(b->iface, SET_SIZE) ||
-@@ -716,6 +725,11 @@ static void pump(Buffer *b, uint64_t now)
+@@ -661,9 +677,20 @@ static void pump(Buffer *b, uint64_t now)
+         uint32_t amp[10], multi[10];
+         int has_amp = hle_ds3d_envelope(b->iface, 0u, amp) && amp[EGD_MODE] != 0u;
+         int has_multi = hle_ds3d_envelope(b->iface, 1u, multi) && multi[EGD_MODE] != 0u;
+-        float doppler = 1.0f;
++        float doppler = 1.0f, makeup = 1.0f;
++        HleDsoundPcmFilter filter = g_pcm_filter;
+ 
++        if (filter)
++            makeup = filter(b->iface, pcm, bytes / (channels * bits / 8u), channels, bits, played_at);
+         if (hle_ds3d_mix(b->iface, channels, volume, has_multi, &mix, &route)) {
++            if (makeup != 1.0f) {
++                uint32_t c, s;
++                for (c = 0; c < 2u; c++) {
++                    for (s = 0; s < (uint32_t)RECOMP_SPEAKERS; s++)
++                        mix.levels[c][s] *= makeup;
++                    mix.reverb[c] *= makeup;
++                }
++            }
+             /* Submitted at its own rate; the mix's ratio plays it at the
+              * model's, so a rate change never restarts the host voice. */
+             doppler = mix.ratio;
+@@ -716,6 +743,11 @@ static void pump(Buffer *b, uint64_t now)
      }
  }
  
@@ -3972,7 +4769,7 @@ index b25cdb3..19e22ee 100644
  /* Play from stopped: the voice starts again, and so do its envelopes. */
  static void envelopes_start(Buffer *b)
  {
-@@ -932,9 +946,53 @@ static Buffer *model_for(uint32_t iface, uint64_t now)
+@@ -932,9 +964,53 @@ static Buffer *model_for(uint32_t iface, uint64_t now)
   * is the same answer at the same frame on every machine. The model's
   * position does not depend on how often it is advanced, so the service
   * thread and the game thread can both advance it within a frame. */
@@ -4027,7 +4824,7 @@ index b25cdb3..19e22ee 100644
  }
  
  /* After a control change, restart the output from the model unless this is a
-@@ -1307,6 +1365,7 @@ HLE_EXPORT(IDirectSoundBuffer_Play)
+@@ -1307,6 +1383,7 @@ HLE_EXPORT(IDirectSoundBuffer_Play)
          if (!continuing) {
              envelopes_start(b);
              notify_start(b, now);
@@ -4035,7 +4832,7 @@ index b25cdb3..19e22ee 100644
          }
      }
      unlock();
-@@ -1702,11 +1761,121 @@ HLE_EXPORT(IDirectSoundBuffer_GetStatus)
+@@ -1702,11 +1779,121 @@ HLE_EXPORT(IDirectSoundBuffer_GetStatus)
      HLE_RETURN(RECOMP_DSOUND_OK);
  }
  
@@ -4158,7 +4955,7 @@ index b25cdb3..19e22ee 100644
      uint64_t now = now_ms();
      Buffer *b;
  
-@@ -1714,7 +1883,11 @@ HLE_EXPORT(IDirectSoundBuffer_GetCurrentPosition)
+@@ -1714,7 +1901,11 @@ HLE_EXPORT(IDirectSoundBuffer_GetCurrentPosition)
      b = model_for(iface, now);
      if (b) {
          static int read_cursor = -1;
@@ -4171,7 +4968,7 @@ index b25cdb3..19e22ee 100644
          cursor = recomp_dsound_buffer_cursor(&b->model, now);
          /* For a buffer whose sound is played, the position as far as it has
           * been read, not as far as the clock says. pump() reads at most every
-@@ -1731,11 +1904,10 @@ HLE_EXPORT(IDirectSoundBuffer_GetCurrentPosition)
+@@ -1731,11 +1922,10 @@ HLE_EXPORT(IDirectSoundBuffer_GetCurrentPosition)
                            xbox_EnvSwitch("RECOMP_DSOUND_READ_CURSOR", 1);
          if (read_cursor && b->output && b->model.playing && b->output_model.playing)
              cursor = b->output_model.cursor_bytes;
@@ -4187,7 +4984,7 @@ index b25cdb3..19e22ee 100644
          /* RECOMP_DSOUND_CURSOR_TRACE=1: what a title polling for its clock
           * sees, once a second per buffer. A movie paced by its sound stops
           * dead when this stops moving. */
-@@ -1757,11 +1929,10 @@ HLE_EXPORT(IDirectSoundBuffer_GetCurrentPosition)
+@@ -1757,11 +1947,10 @@ HLE_EXPORT(IDirectSoundBuffer_GetCurrentPosition)
          }
      }
      unlock();
@@ -4203,7 +5000,7 @@ index b25cdb3..19e22ee 100644
      if (recomp_lockstep_noting())
          recomp_lockstep_note("ds-cursor", iface, cursor, (uint32_t)now);
      HLE_RETURN(RECOMP_DSOUND_OK);
-@@ -1796,6 +1967,7 @@ HLE_EXPORT(IDirectSoundBuffer_SetCurrentPosition)
+@@ -1796,6 +1985,7 @@ HLE_EXPORT(IDirectSoundBuffer_SetCurrentPosition)
          if (result == RECOMP_DSOUND_OK) {
              resync_output(b, 0);
              notify_start(b, now);
@@ -4211,6 +5008,26 @@ index b25cdb3..19e22ee 100644
          }
      }
      unlock();
+diff --git a/src/hle/hle_dsound_3d.h b/src/hle/hle_dsound_3d.h
+index b0e68b8..61563b3 100644
+--- a/src/hle/hle_dsound_3d.h
++++ b/src/hle/hle_dsound_3d.h
+@@ -51,4 +51,15 @@ void hle_ds3d_created(uint32_t voice, uint32_t flags, uint32_t mixbins);
+ /* Xbox pitch (1/4096 octave relative to 48 kHz) as a frequency in Hz. */
+ uint32_t hle_ds3d_pitch_to_frequency(int32_t pitch);
+ 
++/* A title-side filter on what a buffer plays (hle_dsound.c): called on the
++ * service thread with each slice of PCM about to be submitted (`frames` of
++ * `channels` interleaved samples of `bits` bits, played at `rate` Hz), before
++ * the voice's volume and mix. It may change the samples in place, for an
++ * effect of the title's own DSP image, which is not run. It returns the gain
++ * the slice's mix is to be played at to make up for a level it took off to
++ * keep clear of full scale; 1 for none. NULL: none. */
++typedef float (*HleDsoundPcmFilter)(uint32_t iface, void *pcm, uint32_t frames,
++                                    uint32_t channels, uint32_t bits, uint32_t rate);
++void hle_dsound_set_pcm_filter(HleDsoundPcmFilter filter);
++
+ #endif
 diff --git a/src/hle/hle_dsound_stream.c b/src/hle/hle_dsound_stream.c
 index fc9bfd2..5b32b75 100644
 --- a/src/hle/hle_dsound_stream.c
@@ -4332,7 +5149,7 @@ index c1e85c5..fee6066 100644
           * second while anything is held. "The game ignores my controller"
           * splits here into a binding that produces nothing, a title that
 diff --git a/src/hle/hle_menu.cpp b/src/hle/hle_menu.cpp
-index 2127de8..85db76f 100644
+index 2127de8..21f086e 100644
 --- a/src/hle/hle_menu.cpp
 +++ b/src/hle/hle_menu.cpp
 @@ -42,11 +42,56 @@ extern "C" {
@@ -4462,7 +5279,7 @@ index 2127de8..85db76f 100644
      uint16_t       pad_held;     /* its buttons last frame */
      bool           pad_busy;     /* last frame: an item active or a popup open (B is theirs) */
 -    int            tab_now;      /* the tab showing, 0..3 */
-+    int            tab_now;      /* the tab showing, 0..6 (kTabNames) */
++    int            tab_now;      /* the tab showing, an index into tab_list */
      int            tab_want;     /* LB/RB: the tab to show next frame, or -1 */
  } m;
  
@@ -4568,17 +5385,17 @@ index 2127de8..85db76f 100644
 +    if (ImGui::Checkbox("VSync", &vs)) {
 +        rhi_set_vsync(vs);
 +        m.st.vsync = vs;
-         settings_save();
-     }
--    if (m.st.widescreen != m.started.widescreen)
++        settings_save();
++    }
 +    ImGui::SameLine();
 +    ImGui::TextDisabled("no tearing; adds some input latency");
 +
 +    bool vrr = m.st.vrr != 0;
 +    if (ImGui::Checkbox("Variable refresh rate (G-SYNC, FreeSync)", &vrr)) {
 +        m.st.vrr = vrr;
-+        settings_save();
-+    }
+         settings_save();
+     }
+-    if (m.st.widescreen != m.started.widescreen)
 +    if (m.st.vrr != m.started.vrr)
          next_start_note();
  
@@ -4699,7 +5516,7 @@ index 2127de8..85db76f 100644
          const char *names[2] = {"Metal (default)", "Vulkan (MoltenVK)"};
          int r = !strcmp(renderer_meant(m.st.renderer), "moltenvk") ? 1 : 0;
          ImGui::SetNextItemWidth(ImGui::GetFontSize() * 14);
-@@ -895,45 +1038,688 @@ void tab_display()
+@@ -895,45 +1038,736 @@ void tab_display()
  #endif
  }
  
@@ -4709,13 +5526,7 @@ index 2127de8..85db76f 100644
 +static int g_rate_slider = 60;
 +
 +static void save_rate(int hz)
- {
--    int cap = cap_index(hle_frame_cap());
--    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 14);
--    if (ImGui::Combo("Frame cap", &cap, kCapNames, 4)) {
--        hle_set_frame_cap(kCaps[cap]);
--        snprintf(m.st.frame_cap, sizeof m.st.frame_cap, "%s", cap == 3 ? "0" : kCaps[cap]);
--        settings_save();
++{
 +    if (hz <= 0)
 +        snprintf(m.st.frame_cap, sizeof m.st.frame_cap, "0");
 +    else if (hz == 60)
@@ -4735,9 +5546,47 @@ index 2127de8..85db76f 100644
 +TitleOption g_title_options[8];
 +int g_title_option_count;
 +
++/* The title's own text settings (recomp_menu_add_title_text_option), shown
++ * after its checkboxes on the Emulation tab. */
++struct TitleText {
++    const char *key, *label, *help;
++    void (*changed)(const char *value);
++    char buf[512];
++    bool loaded;
++};
++TitleText g_title_texts[4];
++int g_title_text_count;
++
++void tab_title_texts()
++{
++    for (int i = 0; i < g_title_text_count; i++) {
++        TitleText &t = g_title_texts[i];
++        if (!t.loaded) {
++            const char *v = recomp_config_lookup(nullptr, t.key);
++            snprintf(t.buf, sizeof t.buf, "%s", v ? v : "");
++            t.loaded = true;
++        }
++        ImGui::PushID(1000 + i);
++        ImGui::TextUnformatted(t.label);
++        ImGui::SetNextItemWidth(-1.0f);
++        ImGui::InputText("##text", t.buf, sizeof t.buf);
++        /* Kept when the field is left, not at each key. */
++        if (ImGui::IsItemDeactivatedAfterEdit()) {
++            if (!recomp_config_set_title_key(t.key, t.buf))
++                fprintf(stderr, "[MENU] could not save %s\n", t.key);
++            if (t.changed)
++                t.changed(t.buf);
++        }
++        if (t.help)
++            ImGui::TextWrapped("%s", t.help);
++        ImGui::PopID();
++        ImGui::Spacing();
++    }
++}
++
 +void tab_title_options(bool debug)
 +{
-+    int n = 0;
++    int n = debug ? 0 : g_title_text_count;
 +    for (int i = 0; i < g_title_option_count; i++)
 +        n += g_title_options[i].debug == debug;
 +    if (!n)
@@ -4760,6 +5609,8 @@ index 2127de8..85db76f 100644
 +        ImGui::PopID();
 +        ImGui::Spacing();
 +    }
++    if (!debug)
++        tab_title_texts();
 +}
 +
 +/* ------------------------------------------------------------- presets */
@@ -4879,8 +5730,9 @@ index 2127de8..85db76f 100644
 +    fprintf(stderr, "[MENU] preset: %s\n", g_presets[i].name);
 +}
 +
-+/* At the top of the Emulation tab: one choice per preset, and Custom. */
-+void presets_row()
++/* The Presets tab: one choice per preset, each with its help, and Custom
++ * when the settings match none. */
++void tab_presets()
 +{
 +    if (!g_preset_count)
 +        return;
@@ -4888,28 +5740,32 @@ index 2127de8..85db76f 100644
 +    for (int i = 0; i < g_preset_count && now < 0; i++)
 +        if (preset_matches(i))
 +            now = i;
-+    ImGui::TextUnformatted("Preset");
 +    for (int i = 0; i < g_preset_count; i++) {
-+        ImGui::SameLine();
++        ImGui::PushID(i);
 +        if (ImGui::RadioButton(g_presets[i].name, now == i) && now != i)
 +            preset_apply(i);
-+        if (g_presets[i].help && ImGui::IsItemHovered())
-+            ImGui::SetTooltip("%s", g_presets[i].help);
-     }
-     ImGui::SameLine();
--    ImGui::TextDisabled("F10");
--    ImGui::TextWrapped("The game's own logic steps once a frame, so a cap above 60 makes it run "
--                       "fast. For smoother motion, use frame interpolation.");
++        if (g_presets[i].help) {
++            ImGui::Indent();
++            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
++            ImGui::TextWrapped("%s", g_presets[i].help);
++            ImGui::PopStyleColor();
++            ImGui::Unindent();
++        }
++        ImGui::PopID();
++        ImGui::Spacing();
++    }
++    ImGui::Separator();
 +    ImGui::BeginDisabled();
 +    ImGui::RadioButton("Custom", now < 0);
 +    ImGui::EndDisabled();
-+    ImGui::TextWrapped("%s", now >= 0 && g_presets[now].help ? g_presets[now].help
-+                       : "Custom: your own choice of the settings below, matching neither preset.");
-+    ImGui::Separator();
-+    ImGui::Spacing();
++    ImGui::Indent();
++    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
++    ImGui::TextWrapped("Your own choice of settings in the other tabs, matching no preset. "
++                       "Chosen by itself when you change one of them.");
++    ImGui::PopStyleColor();
++    ImGui::Unindent();
 +}
- 
--    int fi = m.st.frame_interp < 1 ? 0 : m.st.frame_interp > 4 ? 3 : m.st.frame_interp - 1;
++
 +/* The welcome, in place of the tabs on the first start. */
 +void draw_welcome(float w)
 +{
@@ -4971,16 +5827,17 @@ index 2127de8..85db76f 100644
 +}
 +
 +void tab_emulation()
-+{
-+    presets_row();
+ {
+-    int cap = cap_index(hle_frame_cap());
 +    int rate = xbox_Nv2aFlipGateRate();
 +    bool unlimited = rate == 0;
 +    if (!unlimited)
 +        g_rate_slider = rate < 30 ? 30 : rate > 360 ? 360 : rate;
 +    ImGui::BeginDisabled(unlimited);
      ImGui::SetNextItemWidth(ImGui::GetFontSize() * 14);
--    if (ImGui::Combo("Frame interpolation", &fi, kInterpNames, 4)) {
--        m.st.frame_interp = fi + 1;
+-    if (ImGui::Combo("Frame cap", &cap, kCapNames, 4)) {
+-        hle_set_frame_cap(kCaps[cap]);
+-        snprintf(m.st.frame_cap, sizeof m.st.frame_cap, "%s", cap == 3 ? "0" : kCaps[cap]);
 +    if (ImGui::SliderInt("Frame rate", &g_rate_slider, 30, 360, "%d Hz",
 +                         ImGuiSliderFlags_AlwaysClamp))
 +        xbox_Nv2aFlipGateSetRate(g_rate_slider);
@@ -5006,14 +5863,16 @@ index 2127de8..85db76f 100644
 +        m.st.frame_adaptive = adaptive;
          settings_save();
      }
--    if (m.st.frame_interp != m.started.frame_interp)
--        next_start_note();
--
--    bool vrr = m.st.vrr != 0;
--    if (ImGui::Checkbox("Variable refresh rate (G-SYNC, FreeSync)", &vrr)) {
--        m.st.vrr = vrr;
 +    ImGui::EndDisabled();
-+    ImGui::SameLine();
+     ImGui::SameLine();
+-    ImGui::TextDisabled("F10");
+-    ImGui::TextWrapped("The game's own logic steps once a frame, so a cap above 60 makes it run "
+-                       "fast. For smoother motion, use frame interpolation.");
+-
+-    int fi = m.st.frame_interp < 1 ? 0 : m.st.frame_interp > 4 ? 3 : m.st.frame_interp - 1;
+-    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 14);
+-    if (ImGui::Combo("Frame interpolation", &fi, kInterpNames, 4)) {
+-        m.st.frame_interp = fi + 1;
 +    ImGui::TextDisabled("at 60 and 30 Hz");
 +    ImGui::TextWrapped("On: a frame that misses its vblank is shown at once. Off: it waits for "
 +                       "the next vblank, as on the console -- a late frame then shows for two. "
@@ -5025,13 +5884,12 @@ index 2127de8..85db76f 100644
 +        m.st.low_latency = ll;
          settings_save();
      }
--    if (m.st.vrr != m.started.vrr)
+-    if (m.st.frame_interp != m.started.frame_interp)
 -        next_start_note();
 -
--    bool fps = hle_fps_overlay() != 0;
--    if (ImGui::Checkbox("Show the frame rate", &fps)) {
--        hle_set_fps_overlay(fps);
--        m.st.fps_overlay = fps;
+-    bool vrr = m.st.vrr != 0;
+-    if (ImGui::Checkbox("Variable refresh rate (G-SYNC, FreeSync)", &vrr)) {
+-        m.st.vrr = vrr;
 +    ImGui::TextWrapped("On: the game waits before each frame instead of after it, so it reads the "
 +                       "controller just before the frame is shown. Still one frame per vblank -- "
 +                       "only less input latency. Off: the game's frame is drawn at once and then "
@@ -5043,12 +5901,19 @@ index 2127de8..85db76f 100644
 +        m.st.audio_sync = as;
          settings_save();
      }
+-    if (m.st.vrr != m.started.vrr)
+-        next_start_note();
 +    ImGui::TextWrapped("On: a game that keeps time by its music is told the position being heard, "
 +                       "not the one already buffered (about 100 ms ahead on Windows), so steps "
 +                       "timed by ear are judged on time and the arrows match the music.");
 +    tab_title_options(false);
 +}
-+
+ 
+-    bool fps = hle_fps_overlay() != 0;
+-    if (ImGui::Checkbox("Show the frame rate", &fps)) {
+-        hle_set_fps_overlay(fps);
+-        m.st.fps_overlay = fps;
+-        settings_save();
 +/* The Controls tab: controller 1's bindings, a keyboard column and a
 + * controller column, each changed by choosing it and pressing what it
 + * should be (input_bindings.h); the dead zones; and Reset. Kept in the
@@ -5318,7 +6183,7 @@ index 2127de8..85db76f 100644
 +    if (ImGui::Checkbox("Load replacement textures", &load)) {
 +        d3d8_texreplace_set_load(load ? 1 : 0);
 +        recomp_config_set_title_key("texture_load", load ? "1" : "0");
-+    }
+     }
 +    ImGui::TextWrapped("A PNG in load\\ named like a dumped one, or ending in the same "
 +                       "_<16 hex digits>, is drawn instead of that texture, at any size. "
 +                       "Switching takes effect at once.");
@@ -5415,29 +6280,49 @@ index 2127de8..85db76f 100644
  }
  
  void tab_mouse()
-@@ -1021,12 +1807,19 @@ void tab_picture()
+@@ -1019,14 +1853,37 @@ void tab_picture()
+     }
+ }
  
- /* RECOMP_MENU_TEST's tab, selected on the menu's first frame. "Advanced" is
-  * the Display tab with its Advanced part open. */
+-/* RECOMP_MENU_TEST's tab, selected on the menu's first frame. "Advanced" is
+- * the Display tab with its Advanced part open. */
 -const char *const kTabNames[4] = {"Display", "Frame rate", "Picture", "Mouse"};
-+const char *const kTabNames[7] = {"Display", "Emulation", "Controls", "Picture", "Textures",
-+                                  "Debug", "Mouse"};
++/* The tabs showing, in order: Presets only when the title registered some,
++ * Mouse only for a title that wants it. RECOMP_MENU_TEST names one to open
++ * on; "Advanced" is the Display tab with its Advanced part open. */
++int tab_list(const char **names)
++{
++    int n = 0;
++    if (g_preset_count > 0)
++        names[n++] = "Presets";
++    names[n++] = "Display";
++    names[n++] = "Emulation";
++    names[n++] = "Controls";
++    names[n++] = "Picture";
++    names[n++] = "Textures";
++    names[n++] = "Debug";
++    if (mouse_tab_wanted())
++        names[n++] = "Mouse";
++    return n;
++}
 +
-+/* How many tabs show: the Mouse tab only for a title that wants it. */
 +int tab_count()
 +{
-+    return mouse_tab_wanted() ? 7 : 6;
++    const char *names[8];
++    return tab_list(names);
 +}
  
  ImGuiTabItemFlags test_select(const char *tab)
  {
      const char *want = !strcmp(m.test_tab, "Advanced") ? "Display" : m.test_tab;
 -    if (m.tab_want >= 0 && m.tab_want < 4 && !strcmp(kTabNames[m.tab_want], tab))
-+    if (m.tab_want >= 0 && m.tab_want < tab_count() && !strcmp(kTabNames[m.tab_want], tab))
++    const char *names[8];
++    int n = tab_list(names);
++    if (m.tab_want >= 0 && m.tab_want < n && !strcmp(names[m.tab_want], tab))
          return ImGuiTabItemFlags_SetSelected;   /* LB/RB on a controller */
      return want[0] && !strcmp(want, tab) ? ImGuiTabItemFlags_SetSelected : 0;
  }
-@@ -1052,6 +1845,11 @@ void draw_menu(unsigned width, unsigned height)
+@@ -1052,6 +1909,11 @@ void draw_menu(unsigned width, unsigned height)
                   ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
                   ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings |
                   ImGuiWindowFlags_AlwaysAutoResize);
@@ -5449,51 +6334,74 @@ index 2127de8..85db76f 100644
      ImGui::SetWindowFontScale(1.35f);
      ImGui::TextUnformatted(online ? "Menu" : "Paused");
      ImGui::SetWindowFontScale(1.0f);
-@@ -1078,14 +1876,19 @@ void draw_menu(unsigned width, unsigned height)
+@@ -1073,29 +1935,59 @@ void draw_menu(unsigned width, unsigned height)
+     ImGui::Spacing();
+ 
+     if (ImGui::BeginTabBar("##tabs")) {
++        int ti = 0;                     /* this tab's place in tab_list */
++        if (g_preset_count > 0) {
++            if (ImGui::BeginTabItem("Presets", nullptr, test_select("Presets"))) {
++                m.tab_now = ti;
++                tab_presets();
++                ImGui::EndTabItem();
++            }
++            ti++;
++        }
+         if (ImGui::BeginTabItem("Display", nullptr, test_select("Display"))) {
+-            m.tab_now = 0;
++            m.tab_now = ti;
              tab_display();
              ImGui::EndTabItem();
          }
 -        if (ImGui::BeginTabItem("Frame rate", nullptr, test_select("Frame rate"))) {
-+        if (ImGui::BeginTabItem("Emulation", nullptr, test_select("Emulation"))) {
-             m.tab_now = 1;
+-            m.tab_now = 1;
 -            tab_frame_rate();
++        ti++;
++        if (ImGui::BeginTabItem("Emulation", nullptr, test_select("Emulation"))) {
++            m.tab_now = ti;
 +            tab_emulation();
-+            ImGui::EndTabItem();
-+        }
-+        if (ImGui::BeginTabItem("Controls", nullptr, test_select("Controls"))) {
-+            m.tab_now = 2;
-+            tab_controls();
              ImGui::EndTabItem();
          }
++        ti++;
++        if (ImGui::BeginTabItem("Controls", nullptr, test_select("Controls"))) {
++            m.tab_now = ti;
++            tab_controls();
++            ImGui::EndTabItem();
++        }
++        ti++;
          bool picture = false;
          if (ImGui::BeginTabItem("Picture", nullptr, test_select("Picture"))) {
 -            m.tab_now = 2;
-+            m.tab_now = 3;
++            m.tab_now = ti;
              tab_picture();
              picture = true;
              ImGui::EndTabItem();
-@@ -1094,8 +1897,18 @@ void draw_menu(unsigned width, unsigned height)
+         }
++        ti++;
+         if (picture != m.picture_tab) {
              m.picture_tab = picture;
              host_request_redraw();      /* undimmed, or dimmed again */
          }
 -        if (ImGui::BeginTabItem("Mouse", nullptr, test_select("Mouse"))) {
 -            m.tab_now = 3;
 +        if (ImGui::BeginTabItem("Textures", nullptr, test_select("Textures"))) {
-+            m.tab_now = 4;
++            m.tab_now = ti;
 +            tab_textures();
 +            ImGui::EndTabItem();
 +        }
++        ti++;
 +        if (ImGui::BeginTabItem("Debug", nullptr, test_select("Debug"))) {
-+            m.tab_now = 5;
++            m.tab_now = ti;
 +            tab_debug();
 +            ImGui::EndTabItem();
 +        }
++        ti++;
 +        if (mouse_tab_wanted() && ImGui::BeginTabItem("Mouse", nullptr, test_select("Mouse"))) {
-+            m.tab_now = 6;
++            m.tab_now = ti;
              tab_mouse();
              ImGui::EndTabItem();
          }
-@@ -1209,6 +2022,17 @@ bool pad_poll(ImGuiIO &io, bool just_opened)
+@@ -1209,6 +2101,17 @@ bool pad_poll(ImGuiIO &io, bool just_opened)
      b = all.buttons;
      if (just_opened)
          m.pad_held = b;                  /* what opened it is not a press here */
@@ -5511,7 +6419,7 @@ index 2127de8..85db76f 100644
      pressed = (uint16_t)(b & ~m.pad_held);
      io.AddKeyEvent(ImGuiKey_GamepadDpadUp, (b & RECOMP_PAD_DPAD_UP) != 0);
      io.AddKeyEvent(ImGuiKey_GamepadDpadDown, (b & RECOMP_PAD_DPAD_DOWN) != 0);
-@@ -1237,7 +2061,8 @@ bool pad_poll(ImGuiIO &io, bool just_opened)
+@@ -1237,7 +2140,8 @@ bool pad_poll(ImGuiIO &io, bool just_opened)
              return true;
          }
          if ((pressed & (RECOMP_PAD_LEFT_SHOULDER | RECOMP_PAD_RIGHT_SHOULDER)) && !m.pad_busy)
@@ -5521,7 +6429,7 @@ index 2127de8..85db76f 100644
      }
      m.pad_held = b;
      return true;
-@@ -1250,7 +2075,7 @@ void menu_present(void *out_view, unsigned width, unsigned height)
+@@ -1250,7 +2154,7 @@ void menu_present(void *out_view, unsigned width, unsigned height)
          m.picture_tab = false;
      }
      /* RECOMP_MENU_TEST=<seconds>[:<tab>]: the menu opened that long after the
@@ -5530,7 +6438,7 @@ index 2127de8..85db76f 100644
       * Mouse), presenting all the while, so a test run can take a picture of
       * it (RECOMP_PRESENT_DUMP) on any renderer. */
      {
-@@ -1274,7 +2099,23 @@ void menu_present(void *out_view, unsigned width, unsigned height)
+@@ -1274,7 +2178,23 @@ void menu_present(void *out_view, unsigned width, unsigned height)
              recomp_menu_set_open(1);
          }
      }
@@ -5555,7 +6463,7 @@ index 2127de8..85db76f 100644
          return;
      if (!gpu_create())
          return;
-@@ -1291,6 +2132,25 @@ void menu_present(void *out_view, unsigned width, unsigned height)
+@@ -1291,6 +2211,25 @@ void menu_present(void *out_view, unsigned width, unsigned height)
          make_base_style();
          g_last = std::chrono::steady_clock::now();
      }
@@ -5581,7 +6489,7 @@ index 2127de8..85db76f 100644
      /* The file as it is now, each time the menu opens: the launcher or a
       * hand edit may have changed it since. */
      bool just_opened = g_reload.exchange(0) != 0;
-@@ -1335,6 +2195,8 @@ void menu_present(void *out_view, unsigned width, unsigned height)
+@@ -1335,6 +2274,8 @@ void menu_present(void *out_view, unsigned width, unsigned height)
          ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), io.DisplaySize,
                                                        IM_COL32(0, 0, 0, 130));
      draw_menu(width, height);
@@ -5590,7 +6498,7 @@ index 2127de8..85db76f 100644
      /* B belongs to an item being changed or a question that is up. */
      m.pad_busy = ImGui::IsAnyItemActive() || ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId);
      m.tab_want = -1;
-@@ -1351,6 +2213,36 @@ void menu_present(void *out_view, unsigned width, unsigned height)
+@@ -1351,6 +2292,51 @@ void menu_present(void *out_view, unsigned width, unsigned height)
  
  } // namespace
  
@@ -5610,6 +6518,21 @@ index 2127de8..85db76f 100644
 +    g_title_options[g_title_option_count++] = TitleOption{key, label, help, value, true};
 +}
 +
++extern "C" void recomp_menu_add_title_text_option(const char *key, const char *label,
++                                                  const char *help,
++                                                  void (*changed)(const char *value))
++{
++    if (!key || !label || g_title_text_count >= 4)
++        return;
++    TitleText &t = g_title_texts[g_title_text_count++];
++    t.key = key;
++    t.label = label;
++    t.help = help;
++    t.changed = changed;
++    t.buf[0] = '\0';
++    t.loaded = false;
++}
++
 +extern "C" void recomp_menu_add_preset(const char *name, const char *help,
 +                                       const char *const *settings)
 +{
@@ -5627,7 +6550,7 @@ index 2127de8..85db76f 100644
  /* The window closed or the game quit with the menu's changes not saved yet. */
  static void menu_save_at_exit(void)
  {
-@@ -1374,6 +2266,11 @@ extern "C" void recomp_menu_install(void)
+@@ -1374,6 +2360,11 @@ extern "C" void recomp_menu_install(void)
      done = true;
      m.tab_want = -1;
      atexit(menu_save_at_exit);
@@ -5640,10 +6563,10 @@ index 2127de8..85db76f 100644
      xbox_D3D8SetUiHook(menu_present);
  }
 diff --git a/src/hle/hle_menu.h b/src/hle/hle_menu.h
-index ee698cf..5cfcc5e 100644
+index ee698cf..8f64daa 100644
 --- a/src/hle/hle_menu.h
 +++ b/src/hle/hle_menu.h
-@@ -32,6 +32,40 @@ void recomp_menu_toggle(void);
+@@ -32,6 +32,50 @@ void recomp_menu_toggle(void);
  /* Registers the menu with the renderer. Called once the device exists. */
  void recomp_menu_install(void);
  
@@ -5661,12 +6584,22 @@ index ee698cf..5cfcc5e 100644
 +void recomp_menu_add_title_debug_option(const char *key, const char *label, const char *help,
 +                                        volatile int *value);
 +
++/* A title's own text setting (a program's path, say), shown after its
++ * checkboxes on the Emulation tab: `label`, a text field, `help` under it
++ * (NULL for none). The field starts from `key` in the settings file; when
++ * it is left after a change the text is saved as `key`
++ * (recomp_config_set_title_key) and `changed` (NULL for none) is called with
++ * it. Kept as given (static strings); before the menu is first drawn; up to
++ * four. */
++void recomp_menu_add_title_text_option(const char *key, const char *label, const char *help,
++                                       void (*changed)(const char *value));
++
 +/* A preset the title offers: a name, a line of help, and the settings it
 + * sets as "key", "value" pairs, NULL at the end. The keys are the settings
 + * file's: the toolkit's frame_cap ("display" there is the display's own
 + * refresh rate), frame_adaptive, low_latency, audio_sync, vrr,
 + * resolution_scale and widescreen, and any title option's key
-+ * (recomp_menu_add_title_option). The Emulation tab shows them at its top
++ * (recomp_menu_add_title_option). A Presets tab, first, shows them
 + * and marks the one the settings match, or Custom when none does; choosing
 + * one sets them all, at once where the runtime can and for the next start
 + * where it cannot. Kept as given (static tables); before the menu is first
@@ -5684,7 +6617,7 @@ index ee698cf..5cfcc5e 100644
  /* Input while it is open, from the window's thread. Positions are in the
   * swap chain's pixels (the window's client area). */
  enum {
-@@ -50,6 +84,8 @@ void recomp_menu_char(unsigned codepoint);
+@@ -50,6 +94,8 @@ void recomp_menu_char(unsigned codepoint);
  /* The window's side, which the menu asks for (src/hle/hle_d3d8.c). */
  void hle_window_set_fullscreen(int on);   /* any thread */
  int  hle_window_fullscreen(void);
@@ -7558,6 +8491,113 @@ index 32ea845..84d834f 100644
  }
  
  void host_error_box(const char *title, const char *message)
+diff --git a/templates/runtime/recomp_types.h b/templates/runtime/recomp_types.h
+index c6619e7..8e2ba19 100644
+--- a/templates/runtime/recomp_types.h
++++ b/templates/runtime/recomp_types.h
+@@ -378,7 +378,12 @@ void recomp_guest_backedge_yield(void);
+ /* For measuring what the check costs; a build without it can deadlock a
+  * title with the guest lock on. */
+ #define RECOMP_BACKEDGE() ((void)0)
++#define RECOMP_BACKEDGE_PENDING() 0
+ #else
++/* The same test, for a function whose registers are cached in locals
++ * (tools/recomp/regcache.py): it stores them before the slow path's call and
++ * reads them back after, so they stay in host registers on the fast path. */
++#define RECOMP_BACKEDGE_PENDING() RECOMP_UNLIKELY(g_guest_lock_waiters)
+ #define RECOMP_BACKEDGE() do {                                           \
+         if (RECOMP_UNLIKELY(g_guest_lock_waiters))                       \
+             recomp_guest_backedge_yield();                               \
+@@ -1157,7 +1162,7 @@ extern volatile uint64_t g_icall_guard_misses;
+     /* Skip garbage VAs outside code section + kernel thunk range */ \
+     if (!RECOMP_ICALL_IS_CODE(_va)) { \
+         recomp_icall_not_code_log(_va, g_esp + 4); \
+-        g_esp += 4; eax = 0; break; \
++        g_esp += 4; g_eax = 0; break; \
+     } \
+     recomp_func_t _fn = recomp_lookup_manual(_va); \
+     if (!_fn) _fn = recomp_lookup(_va); \
+@@ -1166,7 +1171,7 @@ extern volatile uint64_t g_icall_guard_misses;
+                RECOMP_ABI_CALL(_va, _fn); } \
+     else { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_UNRESOLVED); \
+            g_icall_saved_esp = g_esp; g_icall_dispatch_form = 1; \
+-           recomp_icall_fail_log(_va); g_esp += 4; eax = 0; } \
++           recomp_icall_fail_log(_va); g_esp += 4; g_eax = 0; } \
+ } while(0)
+ 
+ /**
+@@ -1240,7 +1245,7 @@ extern volatile uint64_t g_icall_guard_misses;
+     g_icall_count++; \
+     if (!RECOMP_ICALL_IS_CODE(_va)) { \
+         recomp_icall_not_code_log(_va, (saved_esp)); \
+-        g_esp = (saved_esp); eax = 0; break; \
++        g_esp = (saved_esp); g_eax = 0; break; \
+     } \
+     recomp_func_t _fn = recomp_lookup_manual(_va); \
+     if (!_fn) _fn = recomp_lookup(_va); \
+@@ -1249,7 +1254,7 @@ extern volatile uint64_t g_icall_guard_misses;
+                RECOMP_ABI_CALL(_va, _fn); } \
+     else { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_UNRESOLVED); \
+            g_icall_saved_esp = g_esp; g_icall_dispatch_form = 1; \
+-           recomp_icall_fail_log(_va); g_esp = (saved_esp); eax = 0; } \
++           recomp_icall_fail_log(_va); g_esp = (saved_esp); g_eax = 0; } \
+ } while(0)
+ 
+ /**
+@@ -1272,7 +1277,7 @@ extern volatile uint64_t g_icall_guard_misses;
+     g_icall_count++; \
+     if (!RECOMP_ICALL_IS_CODE(_va)) { \
+         recomp_icall_not_code_log(_va, g_esp + 4); \
+-        g_esp += 4; eax = 0; break; \
++        g_esp += 4; g_eax = 0; break; \
+     } \
+     recomp_func_t _fn = recomp_lookup_manual(_va); \
+     if (!_fn) _fn = recomp_lookup(_va); \
+@@ -1281,7 +1286,7 @@ extern volatile uint64_t g_icall_guard_misses;
+                RECOMP_ABI_CALL(_va, _fn); } \
+     else { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_UNRESOLVED); \
+            g_icall_saved_esp = g_esp; g_icall_dispatch_form = 1; \
+-           recomp_icall_fail_log(_va); g_esp += 4; eax = 0; } \
++           recomp_icall_fail_log(_va); g_esp += 4; g_eax = 0; } \
+ } while(0)
+ 
+ /**
+@@ -1302,7 +1307,7 @@ extern volatile uint64_t g_icall_guard_misses;
+     g_icall_count++; \
+     if (!RECOMP_ICALL_IS_CODE(_va)) { \
+         recomp_icall_not_code_log(_va, (saved_esp)); \
+-        g_esp = (saved_esp); eax = 0; break; \
++        g_esp = (saved_esp); g_eax = 0; break; \
+     } \
+     RECOMP_ICALL_OBSERVE_SITE((site), _va); \
+     recomp_func_t _fn = recomp_lookup_manual(_va); \
+@@ -1312,7 +1317,7 @@ extern volatile uint64_t g_icall_guard_misses;
+                RECOMP_ABI_CALL(_va, _fn); } \
+     else { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_UNRESOLVED); \
+            g_icall_saved_esp = g_esp; g_icall_dispatch_form = 1; \
+-           recomp_icall_fail_log(_va); g_esp = (saved_esp); eax = 0; } \
++           recomp_icall_fail_log(_va); g_esp = (saved_esp); g_eax = 0; } \
+ } while(0)
+ 
+ /* RECOMP_ICALL_SAFE_AT_CC - RECOMP_ICALL_SAFE_AT for a call the caller
+@@ -1325,7 +1330,7 @@ extern volatile uint64_t g_icall_guard_misses;
+     g_icall_count++; \
+     if (!RECOMP_ICALL_IS_CODE(_va)) { \
+         recomp_icall_not_code_log(_va, g_esp + 4); \
+-        g_esp += 4; eax = 0; break; \
++        g_esp += 4; g_eax = 0; break; \
+     } \
+     RECOMP_ICALL_OBSERVE_SITE((site), _va); \
+     recomp_func_t _fn = recomp_lookup_manual(_va); \
+@@ -1335,7 +1340,7 @@ extern volatile uint64_t g_icall_guard_misses;
+                RECOMP_ABI_CALL(_va, _fn); } \
+     else { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_UNRESOLVED); \
+            g_icall_saved_esp = g_esp; g_icall_dispatch_form = 1; \
+-           recomp_icall_fail_log(_va); g_esp += 4; eax = 0; } \
++           recomp_icall_fail_log(_va); g_esp += 4; g_eax = 0; } \
+ } while(0)
+ 
+ /**
 diff --git a/third_party/stb/stb_image.h b/third_party/stb/stb_image.h
 index 7e165ce..9eedabe 100644
 --- a/third_party/stb/stb_image.h
@@ -7571,3 +8611,859 @@ index 7e165ce..9eedabe 100644
      Julian Raschke          Gregory Mullen     Christian Floisand   github:darealshinji
      Baldur Karlsson         Kevin Schmidt      JR Smith             github:Michaelangel007
                              Brad Weinberger    Matvey Cherevko      github:mosra
+diff --git a/tools/recomp/icall_feedback.py b/tools/recomp/icall_feedback.py
+index d12421d..fccb3b1 100644
+--- a/tools/recomp/icall_feedback.py
++++ b/tools/recomp/icall_feedback.py
+@@ -282,7 +282,7 @@ def cmd_merge(args):
+     sites, seen = merge_sites(sites_db, [sites_dump_beside(p) for p in args.dumps])
+     if seen:
+         small = sum(1 for ts, sat in sites.values() if not sat and len(ts) <= 4)
+-        print("  sites database: %s -- %d sites, %d guardable (<= 4 targets), %d saturated"
++        print("  sites database: %s -- %d sites, %d guardable (<= 6 targets), %d saturated"
+               % (sites_db, len(sites), small,
+                  sum(1 for _, sat in sites.values() if sat)))
+ 
+diff --git a/tools/recomp/lifter.py b/tools/recomp/lifter.py
+index 6b23cd5..ca34dca 100644
+--- a/tools/recomp/lifter.py
++++ b/tools/recomp/lifter.py
+@@ -3340,7 +3340,13 @@ class Lifter:
+             recorded = self.icall_site_targets.get(site)
+             guards = [t for t in (recorded or [])
+                       if t in self.func_db and t not in self.manual_functions]
+-            if recorded and 0 < len(recorded) <= 4 and len(guards) == len(recorded):
++            # Every recorded target a direct call can reach is guarded, up to
++            # the six a site records before it is saturated (and dropped on
++            # load). A recorded target that is not translated, or that
++            # recomp_lookup_manual replaces, is left to the fallback: an arm
++            # is only a shortcut to what the dispatch would call, so guarding
++            # part of a site is as exact as guarding all of it.
++            if recorded and 0 < len(set(guards)) <= 6:
+                 arms = " else ".join(
+                     f"if (_icall_target == 0x{t:08X}u) {{ RECOMP_ICALL_GUARD_HIT(); "
+                     f"RECOMP_ABI_CALL(0x{t:08X}u, {self._call_target_name(t)}); }}"
+diff --git a/tools/recomp/regcache.py b/tools/recomp/regcache.py
+new file mode 100644
+index 0000000..870497b
+--- /dev/null
++++ b/tools/recomp/regcache.py
+@@ -0,0 +1,510 @@
++"""Keep a lifted function's guest registers in C locals.
++
++The guest's general registers are fields of one thread-local struct (g_cpu,
++recomp_cpu.h), and the generated code reaches them through `#define eax g_eax`.
++Every use is then a thread-local access, and since MSVC assumes any store
++through a pointer may alias any global, each MEM32(...) = ... store makes the
++compiler read every register it needs next back from g_cpu. A guest loop that
++does nothing but load and store guest memory spends much of its time doing that.
++
++This pass rewrites one lifted function so that, between calls, the registers
++live in plain locals (_rc_eax, ...), which the compiler keeps in host
++registers:
++
++  * At entry each register the function touches is read from g_cpu into its
++    local, and `eax` and the others name the locals for the rest of the body.
++  * A statement that can reach code which reads or writes g_cpu -- a call to a
++    lifted function, an indirect call, a kernel or HLE call, any helper not
++    known to leave the registers alone, an explicit g_eax..., a return -- is a
++    "barrier". Before it, every register the function writes is stored back
++    (RC_OUT); inside it, the register names are rewritten to the globals, so it
++    runs exactly as before; after it (and before any goto out of it) every
++    cached register is read back (RC_IN). A load nothing reads afterwards is
++    removed by the C compiler.
++  * The loop back-edge check (RECOMP_BACKEDGE) is a barrier only on its slow
++    path, where another guest thread may run.
++
++The guest sees the same values in the same order: memory accesses are not
++moved (they stay volatile), and at every point where anything outside this
++function can look at g_cpu, g_cpu holds what it held before this pass.
++
++Functions that use setjmp (guest setjmp, C++ catch landings) are left alone:
++a local changed between setjmp and longjmp is indeterminate in C.
++
++Set RECOMP_LIFT_REGCACHE=0 in the environment of the lift to turn it off.
++"""
++
++import os
++import re
++
++GPRS = ("eax", "ecx", "edx", "ebx", "esi", "edi", "esp")
++XMMS = tuple(f"xmm{i}" for i in range(8))
++MMXS = tuple(f"mm{i}" for i in range(8))
++REGS = GPRS + XMMS + MMXS
++_REG_SET = frozenset(REGS)
++_REG_TYPE = dict([(r, "uint32_t") for r in GPRS] + [(r, "RecompXmm") for r in XMMS]
++                 + [(r, "RecompMmx") for r in MMXS])
++
++# Helpers whose expansion neither reads nor writes the guest's general
++# registers (checked against templates/runtime/*.h and the functions they
++# call). Everything not listed here, and every name not defined by the
++# runtime headers, counts as a barrier.
++PURE_CALLS = frozenset("""
++MEM8 MEM16 MEM32 MEM64 SMEM8 SMEM16 SMEM32 SMEM64 MEMF MEMD XBOX_PTR
++PUSH32 POP32 PUSH16 POP16 LO8 HI8 LO16 SET_LO8 SET_HI8 SET_LO16
++ZX8 ZX16 SX8 SX16 BSWAP32 RECOMP_PARITY8 recomp_parity8 RECOMP_DF_STEP
++RECOMP_DIV_CHECK RECOMP_IDIV_CHECK RECOMP_UNLIKELY __builtin_expect
++RECOMP_ATOMIC_ADD32 RECOMP_ATOMIC_CAS32
++RECOMP_FCMP RECOMP_FCMP_CC RECOMP_FP_PC RECOMP_X87 RECOMP_X87_SQRT
++recomp_x87_nan recomp_fp_round24 recomp_fxam recomp_fist recomp_frndint
++recomp_f80_load recomp_f80_store
++fp_push fp_pop fp_top fp_st fp_st1
++recomp_sin recomp_cos recomp_tan recomp_atan2 recomp_exp2 recomp_log2
++recomp_cpuid recomp_eflags_push recomp_eflags_pop xbox_ReadTimeStampCounter
++recomp_cmp_pred recomp_cvttss2si recomp_cvtss2si
++memcpy memmove memset fabs fabsf sqrt sqrtf ldexp floor ceil fmod trunc
++nearbyint rint copysign signbit isnan isinf isfinite frexp
++""".split())
++
++# Functions outside the runtime headers that a pure helper may call: the C
++# library's, the compiler's, and runtime functions checked to leave g_cpu's
++# general registers alone.
++_HOST_PURE = frozenset("""
++memcpy memmove memset fabs fabsf sqrt sqrtf ldexp floor ceil fmod trunc
++nearbyint rint copysign signbit isnan isinf isfinite frexp modf pow exp log
++sin cos tan atan2 atan exp2 log2 INT64_C UINT64_C
++_InterlockedCompareExchange _InterlockedCompareExchange16
++_InterlockedCompareExchange8 _InterlockedExchange _InterlockedExchange16
++_InterlockedExchange8 _InterlockedExchangeAdd _InterlockedExchangeAdd16
++_InterlockedExchangeAdd8 _InterlockedOr _InterlockedAnd _InterlockedXor
++__atomic_compare_exchange_n __atomic_exchange_n __atomic_fetch_add
++__sync_fetch_and_add __sync_val_compare_and_swap __builtin_expect
++__builtin_trap _mm_cvtss_si32 _mm_cvttss_si32 _mm_set_ss
++recomp_int_divide_fault recomp_cpuid recomp_eflags_push recomp_eflags_pop
++xbox_ReadTimeStampCounter recomp_sin recomp_cos recomp_tan recomp_atan2
++recomp_exp2 recomp_log2
++""".split())
++
++_RUNTIME_DIR = os.path.normpath(os.path.join(
++    os.path.dirname(__file__), "..", "..", "templates", "runtime"))
++_RUNTIME_FILES = ("recomp_types.h", "recomp_types_simd.h", "recomp_cxx.h",
++                  "recomp_cpu.h")
++_TOUCHES_GPR = re.compile(
++    r"\b(g_)?(eax|ecx|edx|ebx|esi|edi|esp|xmm[0-7]|mm[0-7])\b|\bg_cpu\b|\bg_icall")
++
++
++_WRITES_ARGS = set()     # runtime macros that assign one of their arguments
++_INLINE_FUNCS = set()    # runtime static functions: arguments by value
++
++
++def _runtime_pure_names():
++    """Helpers the runtime headers define (macros and static functions) that
++    neither name a general register nor call anything that might. Read from
++    the headers, so a helper added there is classified without a list here."""
++    bodies = {}
++    for fn in _RUNTIME_FILES:
++        path = os.path.join(_RUNTIME_DIR, fn)
++        try:
++            with open(path, encoding="utf-8") as fh:
++                src = fh.read()
++        except OSError:
++            continue
++        src = re.sub(r"\\\r?\n", " ", src)
++        src = re.sub(r"/\*.*?\*/", " ", src, flags=re.S)
++        for m in re.finditer(r"^\s*#\s*define\s+(\w+)\(([^)]*)\)(.*)$", src, re.M):
++            bodies.setdefault(m.group(1), []).append(m.group(3))
++            params = [x.strip() for x in m.group(2).split(",") if x.strip()]
++            if any(re.search(r"(?:\(\s*%s\s*\)|\b%s\b)\s*(?:[-+*/%%&|^]|<<|>>)?=(?!=)|(?:\+\+|--)\s*\(?\s*%s\b|\b%s\s*\)?\s*(?:\+\+|--)|&\s*\(?\s*%s\b"
++                             % ((re.escape(x),) * 5), m.group(3)) for x in params):
++                _WRITES_ARGS.add(m.group(1))
++        for m in re.finditer(r"static\s+(?:inline|__inline|__forceinline)"
++                             r"[^;{()]*?\b(\w+)\s*\(([^)]*)\)\s*\{", src):
++            i, d = m.end(), 1
++            while d and i < len(src):
++                d += src[i] == "{"
++                d -= src[i] == "}"
++                i += 1
++            bodies.setdefault(m.group(1), []).append(src[m.end():i])
++            _INLINE_FUNCS.add(m.group(1))
++        # Static functions a generator macro writes: RECOMP_MMX_BINOP(NAME,
++        # ..., EXPR) and its kind. Their bodies are the macro's (checked by
++        # its own entry) plus the expression passed in.
++        for m in re.finditer(r"^\s*(RECOMP_(?:MMX|XMM)_[A-Z]+)\s*\(\s*(\w+)\s*,(.*)\)\s*;?\s*$",
++                             src, re.M):
++            bodies.setdefault(m.group(2), []).append(
++                m.group(3) + " " + m.group(1) + "(x)")
++            _INLINE_FUNCS.add(m.group(2))
++    calls = {}
++    for name, defs in bodies.items():
++        c = set()
++        for b in defs:
++            if _TOUCHES_GPR.search(b):
++                c.add(None)       # impure on its own
++            b = re.sub(r'"(?:\\.|[^"\\])*"', "", b)
++            c |= {x for x in re.findall(r"\b([A-Za-z_]\w*)\s*\(", b)
++                  if x not in _NOT_CALLS}
++        calls[name] = c
++    pure = set()
++    changed = True
++    while changed:
++        changed = False
++        for name, c in calls.items():
++            if name in pure or None in c:
++                continue
++            if all(x == name or x in pure or (x not in calls and x in _HOST_PURE)
++                   for x in c):
++                pure.add(name)
++                changed = True
++    return frozenset(pure)
++
++
++# Pure helpers that only read the arguments they are given, so a register
++# passed to one is not written by it.
++READ_ONLY_ARGS = frozenset("""
++MEM8 MEM16 MEM32 MEM64 SMEM8 SMEM16 SMEM32 SMEM64 MEMF MEMD XBOX_PTR
++LO8 HI8 LO16 ZX8 ZX16 SX8 SX16 BSWAP32 RECOMP_PARITY8 recomp_parity8
++RECOMP_DF_STEP RECOMP_DIV_CHECK RECOMP_IDIV_CHECK RECOMP_UNLIKELY
++__builtin_expect RECOMP_ATOMIC_ADD32 RECOMP_ATOMIC_CAS32
++RECOMP_FCMP RECOMP_FCMP_CC RECOMP_FP_PC RECOMP_X87 RECOMP_X87_SQRT
++recomp_x87_nan recomp_fp_round24 recomp_fxam recomp_fist recomp_frndint
++fp_push fp_st recomp_sin recomp_cos recomp_tan recomp_atan2 recomp_exp2
++recomp_log2 recomp_eflags_pop recomp_cmp_pred recomp_cvttss2si
++recomp_cvtss2si memcpy memmove memset fabs fabsf sqrt sqrtf ldexp floor
++ceil fmod trunc nearbyint rint copysign signbit isnan isinf isfinite
++""".split())
++
++# Keywords and type names that can sit before '(' without being a call.
++_NOT_CALLS = frozenset("""
++if for while switch return sizeof do else case goto break continue
++uint8_t uint16_t uint32_t uint64_t int8_t int16_t int32_t int64_t
++int char short long float double unsigned signed void size_t uintptr_t
++intptr_t ptrdiff_t __extension__ defined
++""".split())
++
++_TOKEN = re.compile(
++    r'"(?:\\.|[^"\\])*"'          # string literal
++    r"|'(?:\\.|[^'\\])*'"          # char literal
++    r"|/\*.*?\*/"                  # comment
++    r"|//[^\n]*"                   # line comment
++    r"|[A-Za-z_]\w*"               # identifier
++    r"|0[xX][0-9A-Fa-f]+[uUlL]*|\d+[uUlL]*"
++    r"|<<=|>>=|\+\+|--|->|&&|\|\||[-+*/%&|^!=<>]=|<<|>>"
++    r"|\S", re.S)
++
++_ASSIGN_OPS = frozenset(("=", "+=", "-=", "*=", "/=", "%=", "&=", "|=",
++                         "^=", "<<=", ">>="))
++_GLOBAL_REG = re.compile(r"^g_(eax|ecx|edx|ebx|esi|edi|esp|xmm[0-7]|mm[0-7])$")
++
++
++def enabled():
++    return os.environ.get("RECOMP_LIFT_REGCACHE", "1") not in ("0", "off", "")
++
++
++def _code_tokens(text):
++    """Tokens of a line with comments dropped and strings kept whole."""
++    return [t for t in _TOKEN.findall(text)
++            if not (t.startswith("/*") or t.startswith("//"))]
++
++
++def _group_statements(body):
++    """Split body lines into statements: runs of lines whose braces and
++    parentheses balance, an `else` joining the statement before it, and a
++    preprocessor line with its continuations standing alone."""
++    groups, cur, depth, in_pp = [], [], 0, False
++    for line in body:
++        s = line.strip()
++        if in_pp or (not cur and s.startswith("#")):
++            cur.append(line)
++            in_pp = line.rstrip().endswith("\\")
++            if not in_pp:
++                groups.append(("pp", cur))
++                cur = []
++            continue
++        if not cur and s.startswith("else") and groups and groups[-1][0] == "code":
++            # `else` continues the if statement before it.
++            cur = groups.pop()[1]
++        cur.append(line)
++        for t in _code_tokens(line):
++            if t in ("{", "("):
++                depth += 1
++            elif t in ("}", ")"):
++                depth -= 1
++        if depth <= 0:
++            depth = 0
++            groups.append(("code", cur))
++            cur = []
++    if cur:
++        groups.append(("code", cur))
++    return groups
++
++
++def _calls(tokens):
++    """(index, name) of each identifier immediately followed by '('."""
++    out = []
++    for i in range(len(tokens) - 1):
++        t = tokens[i]
++        if tokens[i + 1] == "(" and (t[0].isalpha() or t[0] == "_") \
++                and t not in _NOT_CALLS:
++            out.append((i, t))
++    return out
++
++
++def _is_barrier(tokens):
++    for t in tokens:
++        if t == "return" or _GLOBAL_REG.match(t) or t == "g_cpu":
++            return True
++        if t in ("setjmp", "_setjmp", "longjmp", "_longjmp"):
++            return True
++    pure = _pure_calls()
++    for _, name in _calls(tokens):
++        if name == "RECOMP_BACKEDGE":
++            continue
++        if name not in pure:
++            return True
++    return False
++
++
++_PURE_CACHE = None
++
++
++def _reads_only(name):
++    _pure_calls()
++    if name in READ_ONLY_ARGS or name in _INLINE_FUNCS:
++        return True
++    return name in _PURE_CACHE and name not in _WRITES_ARGS and name not in (
++        "PUSH32", "POP32", "PUSH16", "POP16", "SET_LO8", "SET_HI8", "SET_LO16",
++        "fp_push", "fp_pop", "fp_top", "fp_st", "fp_st1")
++
++
++def _pure_calls():
++    global _PURE_CACHE
++    if _PURE_CACHE is None:
++        _PURE_CACHE = PURE_CALLS | _runtime_pure_names()
++    return _PURE_CACHE
++
++
++def _written_regs(tokens):
++    """Registers this pure statement may write."""
++    written = set()
++    # For each '(' the name of the call it opens, or None.
++    stack = []
++    for i, t in enumerate(tokens):
++        if t == "(":
++            prev = tokens[i - 1] if i else ""
++            is_call = (prev[:1].isalpha() or prev[:1] == "_") and prev not in _NOT_CALLS
++            stack.append(prev if is_call else None)
++            continue
++        if t == ")":
++            if stack:
++                stack.pop()
++            continue
++        if t not in _REG_SET:
++            continue
++        # Past a lane or member access (xmm0.f[0], mm1.uw[2]) to what follows.
++        k = i + 1
++        while k < len(tokens):
++            if tokens[k] == "." and k + 1 < len(tokens):
++                k += 2
++            elif tokens[k] == "[":
++                d = 0
++                while k < len(tokens):
++                    d += tokens[k] == "["
++                    d -= tokens[k] == "]"
++                    k += 1
++                    if d == 0:
++                        break
++            else:
++                break
++        nxt = tokens[k] if k < len(tokens) else ""
++        prv = tokens[i - 1] if i else ""
++        if nxt in _ASSIGN_OPS or nxt in ("++", "--") or prv in ("++", "--", "&"):
++            written.add(t)
++            continue
++        # An argument of a call that may write it (PUSH32's sp, POP32's
++        # dst, SET_LO8's register): any enclosing call not known read-only.
++        for name in stack:
++            if name is not None and not _reads_only(name):
++                written.add(t)
++                break
++    return written
++
++
++def _rename_to_globals(line):
++    """Rewrite the bare register names of a barrier statement to the globals,
++    and make each goto out of it reload the cache first."""
++    out = []
++    pos = 0
++    for m in _TOKEN.finditer(line):
++        t = m.group(0)
++        out.append(line[pos:m.start()])
++        pos = m.end()
++        if t in _REG_SET:
++            out.append("g_" + t)
++        else:
++            out.append(t)
++    out.append(line[pos:])
++    return "".join(out)
++
++
++def _wrap_gotos(text, rc_in):
++    return re.sub(r"\bgoto\s+(loc_[0-9A-Fa-f]+)\s*;",
++                  lambda m: "{ " + rc_in + " goto " + m.group(1) + "; }", text)
++
++
++_LABEL = re.compile(r"^\s*(loc_[0-9A-Fa-f]+)\s*:")
++_GOTO = re.compile(r"\bgoto\s+(loc_[0-9A-Fa-f]+)\s*;")
++
++XBOX_PTR_GLOBAL = "#define XBOX_PTR(addr) ((uintptr_t)(uint32_t)(addr) + g_xbox_mem_offset)"
++
++
++def _dirty_in(info, cached):
++    """For each statement, the registers whose local may differ from the
++    global when it starts: written since the function began or since the last
++    barrier, along any path. Paths follow fall-through and gotos; a barrier
++    leaves every local equal to its global."""
++    n = len(info)
++    labels = {}
++    for i, (kind, glines, barrier, toks) in enumerate(info):
++        m = _LABEL.match(glines[0]) if kind == "code" else None
++        if m:
++            labels[m.group(1)] = i
++    succ, gen = [], []
++    for i, (kind, glines, barrier, toks) in enumerate(info):
++        text = "\n".join(glines)
++        targets = [labels[t] for t in _GOTO.findall(text) if t in labels]
++        code = " ".join(_code_tokens(text))
++        unconditional = code.startswith("goto ") and code.count(";") == 1
++        s = [] if unconditional else ([i + 1] if i + 1 < n else [])
++        succ.append((s, targets))
++        if kind == "pp":
++            gen.append(None)                       # passes its state through
++        elif barrier:
++            gen.append("barrier")
++        else:
++            gen.append(_written_regs(toks) & set(cached))
++    din = [set() for _ in range(n)]
++    dout = [None] * n
++    work = list(range(n))
++    queued = set(work)
++    while work:
++        i = work.pop(0)
++        queued.discard(i)
++        g = gen[i]
++        if g == "barrier":
++            out_fall, out_goto = set(), set()
++        elif g is None:
++            out_fall = out_goto = set(din[i])
++        else:
++            out_fall = out_goto = din[i] | g
++        dout[i] = out_fall
++        fall, gotos = succ[i]
++        for j, st in [(j, out_fall) for j in fall] + [(j, out_goto) for j in gotos]:
++            if not st <= din[j]:
++                din[j] |= st
++                if j not in queued:
++                    work.append(j)
++                    queued.add(j)
++    return din, dout
++
++
++def _simd_ratio():
++    try:
++        return float(os.environ.get("RECOMP_LIFT_REGCACHE_SIMD_RATIO", "0"))
++    except ValueError:
++        return 0.0
++
++
++def apply(lines):
++    """Rewrite a lifted function (a list of lines, from its signature through
++    its body, not yet closed). Returns (lines, cached registers); the caller
++    appends restore_lines(cached) and the closing brace."""
++    try:
++        open_at = lines.index("{")
++    except ValueError:
++        return lines, False
++    head, body = lines[:open_at + 1], lines[open_at + 1:]
++    text = "\n".join(body)
++    if re.search(r"\b(_?setjmp|_?longjmp|RECOMP_CXX_SETJMP)\b", text):
++        return lines, False
++
++    groups = _group_statements(body)
++    info = []
++    used = set()
++    uses = {}
++    barriers = 0
++    for kind, glines in groups:
++        if kind == "pp":
++            info.append((kind, glines, False, None))
++            continue
++        toks = _code_tokens("\n".join(glines))
++        barrier = _is_barrier(toks)
++        info.append((kind, glines, barrier, toks))
++        barriers += barrier
++        if not barrier:
++            for t in toks:
++                if t in _REG_SET:
++                    used.add(t)
++                    uses[t] = uses.get(t, 0) + 1
++
++    # RECOMP_LIFT_REGCACHE_SIMD_RATIO=k caches a vector register only where
++    # the function names it more than k times per barrier. Off (0) by
++    # default: at 1, Ultramix 2's music select was ~2% slower (527 against
++    # 536 fps), its reloads costing less than the global reads they spare.
++    cached = [r for r in REGS if r in used and
++              (_REG_TYPE[r] == "uint32_t" or uses[r] > barriers * _simd_ratio())]
++    if not cached:
++        return lines, False
++    din, dout = _dirty_in(info, cached)
++
++    def rc_out(regs):
++        return " ".join(f"g_{r} = _rc_{r};" for r in REGS if r in regs)
++    rc_in = " ".join(f"_rc_{r} = g_{r};" for r in cached)
++
++    new = list(head)
++    for typ in ("uint32_t", "RecompXmm", "RecompMmx"):
++        regs = [r for r in cached if _REG_TYPE[r] == typ]
++        if regs:
++            new.append(f"    {typ} " + ", ".join(f"_rc_{r} = g_{r}" for r in regs)
++                       + "; /* registers cached in locals (regcache.py) */")
++    # The guest memory base is set once before any lifted code runs; a local
++    # copy spares a reload after every store through a pointer.
++    new.append("    const ptrdiff_t _rc_mo = g_xbox_mem_offset;")
++    new.append("    #undef XBOX_PTR")
++    new.append("    #define XBOX_PTR(addr) ((uintptr_t)(uint32_t)(addr) + _rc_mo)")
++    for r in cached:
++        new.append(f"    #undef {r}")
++        new.append(f"    #define {r} _rc_{r}")
++
++    for i, (kind, glines, barrier, toks) in enumerate(info):
++        if kind == "pp" or not barrier:
++            for ln in glines:
++                if "RECOMP_BACKEDGE();" in ln:
++                    ln = ln.replace(
++                        "RECOMP_BACKEDGE();",
++                        "if (RECOMP_BACKEDGE_PENDING()) { " + rc_out(din[i])
++                        + " recomp_guest_backedge_yield(); " + rc_in + " }")
++                new.append(ln)
++            continue
++        first = glines[0]
++        indent = first[:len(first) - len(first.lstrip())]
++        out = rc_out(din[i])
++        if out:
++            new.append(f"{indent}{out} /* regcache: out */")
++        for ln in glines:
++            new.append(_wrap_gotos(_rename_to_globals(ln), rc_in))
++        new.append(f"{indent}{rc_in} /* regcache: in */")
++    # Control that runs off the bottom of the function (after a trap, or in
++    # dead code the lifter kept) must leave the registers where callers read
++    # them.
++    tail = rc_out(dout[-1] or set()) if info else ""
++    if tail:
++        new.append(f"    {tail} /* regcache: out at the end */")
++    return new, cached
++
++
++def restore_lines(cached):
++    out = ["    #undef XBOX_PTR", "    " + XBOX_PTR_GLOBAL]
++    for r in cached:
++        out.append(f"    #undef {r}")
++        out.append(f"    #define {r} g_{r}")
++    return out
+diff --git a/tools/recomp/test_biased_frame.py b/tools/recomp/test_biased_frame.py
+index 9b2559f..6957556 100644
+--- a/tools/recomp/test_biased_frame.py
++++ b/tools/recomp/test_biased_frame.py
+@@ -10,6 +10,7 @@ so the guest setjmp saved the caller's frame, the longjmp back restored it,
+ and the function returned with esp 0x90 too high.
+ """
+ 
++import re
+ import os
+ import struct
+ import sys
+@@ -69,7 +70,8 @@ def test_a_biased_frame_is_published_and_kept_across_calls():
+     after_lea = c[lea:]
+     assert after_lea.index("g_seh_ebp = ebp;") < after_lea.index("sub_00010040"), c
+     # ...and re-published before the call, as a `mov ebp, esp` frame is.
+-    assert "g_seh_ebp = ebp;\n    PUSH32(esp, 0x00010010u)" in c, c
++    # (regcache.py writes the cached registers back in between.)
++    assert re.search(r"g_seh_ebp = ebp;\n(    g_\w+ = _rc_\w+;.*\n)*    PUSH32\((g_)?esp, 0x00010010u\)", c), c
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/tools/recomp/test_force_return.py b/tools/recomp/test_force_return.py
+index b054061..b37e449 100644
+--- a/tools/recomp/test_force_return.py
++++ b/tools/recomp/test_force_return.py
+@@ -18,6 +18,7 @@ g_force_return, so a build carrying a forced function behaves normally until
+ the variable is set.
+ """
+ 
++import re
+ import os
+ import sys
+ 
+@@ -54,7 +55,8 @@ def test_forced_function_assigns_at_the_ret():
+     assert "g_force_return" not in plain, plain
+ 
+     forced = _translate(image, {BASE: 0})
+-    assert "if (g_force_return) eax = 0x0U;" in forced, forced
++    # (g_eax: regcache.py has written the cached registers back by then.)
++    assert re.search(r"if \(g_force_return\) (g_)?eax = 0x0U;", forced), forced
+     # On the ret line, so the epilogue and the esp adjustment still happen.
+     ret_lines = [l for l in forced.splitlines() if "return;" in l]
+     assert any("g_force_return" in l and "esp += 4" in l for l in ret_lines), \
+diff --git a/tools/recomp/test_icall_guarded.py b/tools/recomp/test_icall_guarded.py
+index 9a42846..845f241 100644
+--- a/tools/recomp/test_icall_guarded.py
++++ b/tools/recomp/test_icall_guarded.py
+@@ -2,10 +2,10 @@
+ 
+ The runtime records, per `call` site, which targets the title reached
+ (icall_sites.dump); the merge tool keeps them per site. For a site whose
+-whole recorded set is small and translated, the lifter compares the target
+-against each and calls it directly, keeping the dispatch-table path as the
++recorded set is small, the lifter compares the target against each one
++it translated and calls it directly, keeping the dispatch-table path as the
+ fallback -- so an unseen target is slow, never wrong. A site with no record,
+-too many targets, or a target the gen does not define stays exactly as
++or too many targets stays exactly as
+ before, apart from now naming its site to the runtime.
+ """
+ import os
+@@ -65,16 +65,18 @@ def test_an_unrecorded_site_names_itself_and_nothing_else():
+     assert c.count("{") == c.count("}"), c
+ 
+ 
+-def test_a_target_the_gen_does_not_define_leaves_the_site_unguarded():
++def test_a_target_the_gen_does_not_define_is_left_to_the_fallback():
+     img, db = _image(), _db()
+     tr = FunctionTranslator(img, db, icall_sites={SITE: [A, BASE + 0x300]})
+     c = tr.translate_function(BASE, db[BASE])
+-    assert "RECOMP_ICALL_GUARD_HIT" not in c, c
++    assert f"RECOMP_ABI_CALL(0x{A:08X}u, sub_{A:08X})" in c, c
++    assert f"0x{BASE + 0x300:08X}u)" not in c.split("RECOMP_ICALL_GUARD_MISS")[0], c
++    assert "/* indirect call, guarded 1 */" in c, c
+ 
+ 
+-def test_more_than_four_targets_leaves_the_site_unguarded():
++def test_more_than_six_targets_leaves_the_site_unguarded():
+     img, db = _image(), _db()
+-    many = [A, B, BASE + 0x21, BASE + 0x22, BASE + 0x23]
++    many = [A, B, BASE + 0x21, BASE + 0x22, BASE + 0x23, BASE + 0x24, BASE + 0x25]
+     for va in many:
+         db.setdefault(va, {"start": f"0x{va:08X}", "end": va + 1, "_addr": va,
+                            "size": 1, "name": f"sub_{va:08X}"})
+diff --git a/tools/recomp/test_regcache.py b/tools/recomp/test_regcache.py
+new file mode 100644
+index 0000000..1e683cd
+--- /dev/null
++++ b/tools/recomp/test_regcache.py
+@@ -0,0 +1,162 @@
++"""regcache.py: guest registers in C locals between barriers.
++
++What must hold for the lifted function to behave exactly as before:
++  * every statement that can reach code reading g_cpu (a call, a return, an
++    explicit g_eax) runs on the globals, with the locals stored before it and
++    read back after it and before each goto out of it;
++  * the loop back-edge check stores and reloads only on its slow path;
++  * control running off the bottom stores the locals;
++  * a function with setjmp is left as it was.
++"""
++
++import os
++import unittest
++from unittest import mock
++
++from . import config, regcache
++from .translator import FunctionTranslator
++from .test_translator_ebp_init import _CONFIG_GLOBALS
++
++BASE = 0x00011000
++
++# push ebp; mov ebp,esp; push esi; mov esi,[ebp+8]; xor eax,eax;
++# top: add eax,[esi]; add esi,4; dec ecx; jnz top;
++# push eax; call BASE; add esp,4; call [eax]; pop esi; pop ebp; ret
++LOOP_AND_CALLS = bytes.fromhex(
++    "558BEC568B750833C0030683C6044975F850E8E9FFFFFF83C404FF105E5DC3")
++
++
++class RegcacheTest(unittest.TestCase):
++    def setUp(self):
++        self._saved = {k: getattr(config, k) for k in _CONFIG_GLOBALS}
++
++    def tearDown(self):
++        for k, v in self._saved.items():
++            setattr(config, k, v)
++
++    def _translate(self, image, on=True):
++        config._install(
++            [config.Section(".text", BASE, len(image), 0x0000, len(image), True)],
++            entry_point=BASE, kernel_thunk_addr=BASE, origin="regcache-test")
++        db = {BASE: {"start": f"0x{BASE:08X}", "end": BASE + len(image),
++                     "_addr": BASE, "size": len(image)}}
++        with mock.patch.dict(os.environ,
++                             {"RECOMP_LIFT_REGCACHE": "1" if on else "0"}):
++            return FunctionTranslator(image, db).translate_function(BASE, db[BASE])
++
++    def test_off_changes_nothing(self):
++        self.assertNotIn("_rc_", self._translate(LOOP_AND_CALLS, on=False))
++
++    def test_locals_declared_and_names_redirected(self):
++        c = self._translate(LOOP_AND_CALLS)
++        self.assertIn("uint32_t _rc_eax = g_eax", c)
++        self.assertIn("#define esp _rc_esp", c)
++        # ... and given back to the globals before the function ends.
++        self.assertLess(c.index("#define esp _rc_esp"), c.index("#define esp g_esp"))
++
++    def test_a_call_runs_on_the_globals_between_out_and_in(self):
++        lines = self._translate(LOOP_AND_CALLS).splitlines()
++        k = next(i for i, l in enumerate(lines) if "RECOMP_ABI_CALL_POP" in l)
++        self.assertIn("PUSH32(g_esp,", lines[k])
++        self.assertIn("regcache: out", lines[k - 1])
++        self.assertIn("g_esp = _rc_esp;", lines[k - 1])
++        self.assertIn("regcache: in", lines[k + 1])
++        self.assertIn("_rc_eax = g_eax;", lines[k + 1])
++
++    def test_indirect_call_block_is_one_barrier(self):
++        lines = self._translate(LOOP_AND_CALLS).splitlines()
++        k = next(i for i, l in enumerate(lines) if "_icall_esp = g_esp" in l)
++        self.assertIn("regcache: out", lines[k - 1])
++        self.assertIn("MEM32(g_eax)", lines[k + 1])
++
++    def test_return_stores_first(self):
++        lines = self._translate(LOOP_AND_CALLS).splitlines()
++        k = next(i for i, l in enumerate(lines) if "return;" in l and "ret" in l)
++        self.assertIn("g_esp += 4", lines[k])
++        self.assertIn("regcache: out", lines[k - 1])
++
++    def test_backedge_syncs_only_on_the_slow_path(self):
++        c = self._translate(LOOP_AND_CALLS)
++        self.assertNotIn("RECOMP_BACKEDGE();", c)
++        line = next(l for l in c.splitlines() if "RECOMP_BACKEDGE_PENDING()" in l)
++        self.assertLess(line.index("g_eax = _rc_eax"),
++                        line.index("recomp_guest_backedge_yield()"))
++        self.assertLess(line.index("recomp_guest_backedge_yield()"),
++                        line.index("_rc_eax = g_eax"))
++
++    def test_loop_body_uses_locals(self):
++        c = self._translate(LOOP_AND_CALLS)
++        self.assertIn("eax = eax + MEM32(esi);", c)   # eax -> _rc_eax by #define
++
++
++class StatementTest(unittest.TestCase):
++    def _apply(self, body):
++        lines = ["void f(void)", "{"] + body
++        out, cached = regcache.apply(lines)
++        return out, cached
++
++    def test_goto_out_of_a_barrier_reloads(self):
++        out, _ = self._apply(["    eax = 1;",
++                              "    if (ecx) { sub_00012345(); goto loc_00011000; }",
++                              "loc_00011000: ;"])
++        line = next(l for l in out if "sub_00012345" in l)
++        self.assertIn("{ _rc_eax = g_eax;", line)
++        self.assertIn("if (g_ecx)", line)
++
++    def test_else_stays_with_its_if(self):
++        out, _ = self._apply(["    if (eax) {",
++                              "      sub_00012345(); }",
++                              "    else { ecx = 0; }"])
++        text = "\n".join(out)
++        self.assertNotIn("}\n    _rc_eax = g_eax; _rc_ecx = g_ecx; /* regcache: in */\n    else", text)
++        k = next(i for i, l in enumerate(out) if l.strip().startswith("else"))
++        self.assertNotIn("regcache", out[k - 1])
++
++    def test_falls_off_the_end_stores(self):
++        out, _ = self._apply(["    eax = 1;"])
++        self.assertIn("regcache: out at the end", out[-1])
++
++    def test_setjmp_left_alone(self):
++        body = ["    eax = 1;", "    { int _sjv = setjmp(*recomp_setjmp_slot(MEM32(esp))); }"]
++        out, cached = self._apply(body)
++        self.assertFalse(cached)
++        self.assertEqual(out, ["void f(void)", "{"] + body)
++
++    def test_unknown_helper_is_a_barrier(self):
++        out, _ = self._apply(["    eax = 1;", "    some_helper(eax);"])
++        k = next(i for i, l in enumerate(out) if "some_helper" in l)
++        self.assertIn("some_helper(g_eax)", out[k])
++        self.assertIn("regcache: out", out[k - 1])
++
++    def test_pure_helper_is_not(self):
++        out, _ = self._apply(["    eax = 1;", "    SET_LO8(ecx, MEM8(eax));"])
++        self.assertFalse(any("regcache: out" in l and "end" not in l for l in out))
++
++    def test_reads_do_not_make_a_register_dirty(self):
++        out, cached = self._apply(["    ecx = MEM32(esi + 4);", "    sub_00012345();"])
++        flush = next(l for l in out if "regcache: out" in l and "end" not in l)
++        self.assertIn("g_ecx = _rc_ecx;", flush)
++        self.assertNotIn("g_esi", flush)
++        self.assertIn("esi", cached)
++
++    def test_vector_registers_cached_with_their_type(self):
++        out, cached = self._apply(["    xmm0.f[0] = xmm0.f[0] * xmm1.f[0];",
++                                   "    mm2 = MMX_PADDD(mm2, mm3);",
++                                   "    sub_00012345();"])
++        self.assertTrue(any(l.strip().startswith("RecompXmm _rc_xmm0 = g_xmm0") for l in out))
++        self.assertTrue(any(l.strip().startswith("RecompMmx _rc_mm2 = g_mm2") for l in out))
++        flush = next(l for l in out if "regcache: out" in l and "end" not in l)
++        # A lane store and a generated helper's result are writes; the
++        # operands only read are not stored back.
++        self.assertIn("g_xmm0 = _rc_xmm0;", flush)
++        self.assertIn("g_mm2 = _rc_mm2;", flush)
++        self.assertNotIn("g_xmm1", flush)
++        self.assertNotIn("g_mm3", flush)
++
++    def test_generated_simd_helper_is_not_a_barrier(self):
++        out, _ = self._apply(["    mm0 = MMX_PSUBD(mm0, mm1);", "    mm0 = MMX_PSLLD(mm0, 2);"])
++        self.assertFalse(any("regcache: out" in l and "end" not in l for l in out))
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tools/recomp/test_translator_backedge.py b/tools/recomp/test_translator_backedge.py
+index 4224be8..d2df58c 100644
+--- a/tools/recomp/test_translator_backedge.py
++++ b/tools/recomp/test_translator_backedge.py
+@@ -6,7 +6,9 @@ lets go (recomp_types.h). A loop header is a block that a later block, or the
+ block itself, jumps back to.
+ """
+ 
++import os
+ import unittest
++from unittest import mock
+ 
+ from . import config
+ from .translator import FunctionTranslator
+@@ -38,7 +40,10 @@ class BackedgeTest(unittest.TestCase):
+             entry_point=BASE, kernel_thunk_addr=BASE, origin="backedge-test")
+         db = {BASE: {"start": f"0x{BASE:08X}", "end": BASE + len(image),
+                      "_addr": BASE, "size": len(image)}}
+-        return FunctionTranslator(image, db).translate_function(BASE, db[BASE])
++        # Where the check goes, not how regcache.py rewrites it (see
++        # test_regcache.py for that).
++        with mock.patch.dict(os.environ, {"RECOMP_LIFT_REGCACHE": "0"}):
++            return FunctionTranslator(image, db).translate_function(BASE, db[BASE])
+ 
+     def test_a_spin_loop_checks_at_its_header(self):
+         c = self._translate(SPIN)
+diff --git a/tools/recomp/translator.py b/tools/recomp/translator.py
+index af52033..84c34d4 100644
+--- a/tools/recomp/translator.py
++++ b/tools/recomp/translator.py
+@@ -25,6 +25,7 @@ from .config import va_to_file_offset, is_code_address
+ from .runtime_headers import (NO_SIMD_DEFINE, refresh_runtime_headers,
+                               simd_opt_out)
+ from . import config as _config
++from . import regcache as _regcache
+ from .disasm import Disassembler
+ from .lifter import (Lifter, lift_basic_block, detect_seh_helpers,
+                      _RESULT_SNAPSHOT_SETTERS,
+@@ -2141,9 +2142,16 @@ class FunctionTranslator:
+         if _last_label_idx is not None and not _has_stmt_after:
+             lines.insert(_last_label_idx + 1, "    (void)0;")
+ 
++        # Guest registers in C locals between calls (regcache.py).
++        rc_cached = None
++        if _regcache.enabled():
++            lines, rc_cached = _regcache.apply(lines)
++
+         # Undefine FPU macros
+         if has_fpu:
+             lines.extend(FP_STACK_UNDEFS)
++        if rc_cached:
++            lines.extend(_regcache.restore_lines(rc_cached))
+ 
+         lines.append(f"}}")
+         lines.append(f"")

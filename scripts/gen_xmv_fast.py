@@ -62,9 +62,6 @@ def main():
         "#include <math.h>",
         "",
     ]
-    for reg in GPRS + MMX + XMM:
-        parts.append(f"#undef {reg}")
-        parts.append(f"#define {reg} l_{reg}")
     made = 0
     for name in FUNCS:
         body = find(gen_dir, name)
@@ -77,7 +74,12 @@ def main():
         if text.count("return;") != 1:
             sys.exit(f"gen_xmv_fast: sub_{name}_gen has {text.count('return;')} returns")
         uses_xmm = re.search(r"\bxmm[0-7]\b", text) is not None
-        regs = GPRS + MMX + (XMM if uses_xmm else [])
+        # A lift with recompose's register cache (tools/recomp/regcache.py)
+        # already keeps the registers it names in locals (`#define eax
+        # _rc_eax`) and stores them before its return; only the others are
+        # cached here, or the store below would overwrite its result.
+        regs = [r for r in GPRS + MMX + (XMM if uses_xmm else [])
+                if f"#define {r} _rc_{r}" not in text]
         load = []
         store = []
         for reg in regs:
@@ -87,15 +89,21 @@ def main():
         inner = body[1:-1]                                   # without "{" and "}"
         inner = [l.replace("return;", "goto fast_exit;") for l in inner]
         parts.append("")
+        for reg in regs:
+            parts.append(f"#undef {reg}")
+            parts.append(f"#define {reg} l_{reg}")
         parts.append(f"void sub_{name}_fast(void)")
         parts.append("{")
         parts.extend(load)
         parts.append("    {")
         parts.extend(inner)
         parts.append("    }")
-        parts.append("fast_exit:")
+        parts.append("fast_exit: ;")
         parts.extend(store)
         parts.append("}")
+        for reg in regs:
+            parts.append(f"#undef {reg}")
+            parts.append(f"#define {reg} g_{reg}")
         made += 1
     Path(out).write_text("\n".join(parts) + "\n", encoding="utf-8")
     print(f"gen_xmv_fast: {made} function(s) -> {out}")

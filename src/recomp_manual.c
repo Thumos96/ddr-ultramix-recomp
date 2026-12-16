@@ -525,6 +525,8 @@ extern void sub_00031B90(void);
 
 #define XB32(va) (*(volatile uint32_t *)((uintptr_t)(uint32_t)(va) + g_xbox_mem_offset))
 #define XB8(va)  (*(volatile int8_t *)((uintptr_t)(uint32_t)(va) + g_xbox_mem_offset))
+#define XB16(va) (*(volatile int16_t *)((uintptr_t)(uint32_t)(va) + g_xbox_mem_offset))
+#define XBF(va)  (*(volatile float *)((uintptr_t)(uint32_t)(va) + g_xbox_mem_offset))
 
 /* Read once at start (ddr_judging_install), then the menu's switch: the
  * "Smooth note scrolling" option in the Emulation tab, and the presets. */
@@ -855,12 +857,233 @@ void ddr_options(int *instant, int *exact, int *smooth)
 extern void sub_0002D340_gen(void);
 void step_log_frame(uint32_t obj, double exact);
 
+/* ── Double on two controllers: both buttons of an arrow (both_buttons;
+ * RECOMP_BOTH_BUTTONS) ──────────────────────────────────────────────────────
+ *
+ * Every arrow is on the D-pad and on a face button. With one controller a
+ * player, the game takes the new presses from the pad's own records of them,
+ * so each button counts. In Double it works them out from the arrows held
+ * (sub_0002F470), where the two are one: with one down, pressing the other
+ * is nothing, and its note is missed (18 taps of X under a held D-pad Left
+ * made one press). On, the pads' records are read for Double too, when it is
+ * played on two controllers (layout 0 at 0x005029F6; on one controller the
+ * two buttons are different arrows). Only arrows the game has as held count,
+ * which keeps its limit of four at once. */
+volatile int g_both_buttons = 1;
+
+static uint8_t pad_new_presses(uint32_t port)
+{
+    static const uint8_t dpad[4] = { 4u, 2u, 1u, 8u }, face[4] = { 2u, 0u, 3u, 1u };
+    uint32_t pad = 0x0041AE48u + port * 0x9Cu, k;
+    uint8_t out = 0;
+
+    if (port >= 4u)
+        return 0;
+    for (k = 0; k < 4u; k++)                  /* as sub_0002F370 and its three likes */
+        if ((XB16(pad + 0x14u) & dpad[k]) ||
+            (XB32(pad + 0x98u) != 2u && XB8(pad + 0x1Eu + face[k])))
+            out |= (uint8_t)(1u << k);
+    return out;
+}
+
+static void double_second_buttons(uint32_t obj)
+{
+    extern void sub_0002D2B0(void);           /* the press's rumble: (obj), player in esi */
+    uint32_t p, i, now, esi;
+    uint8_t extra;
+
+    if (!g_both_buttons || !obj || !XB32(obj + 0x20u) || XB8(0x005029F6u) != 0)
+        return;
+    extra = (uint8_t)(pad_new_presses(XB32(0x005018E4u)) |
+                      pad_new_presses(XB32(0x005018E8u)) << 4);
+    now = XB32(obj + 0xC6D0u);
+    for (p = 0; extra && p < 4u; p++) {
+        uint32_t blk = obj + 0xC6E4u + p * 0x44u;
+        uint8_t had = XB8(blk + 3u), add;
+
+        if (XB32(obj + 0x24u + p * 0x10u) != 2u)
+            continue;
+        add = (uint8_t)(extra & XB8(blk) & ~had);
+        if (!add)
+            continue;
+        XB8(blk + 3u) = (uint8_t)(had | add);      /* pressed now */
+        XB8(blk + 1u) = (uint8_t)(XB8(blk + 1u) | add);  /* in the last 7 ticks */
+        for (i = 0; i < 8u; i++)
+            if (add & (1u << i))
+                XB32(blk + 0x24u + 4u * i) = now;
+        if (!had && XB8(0x005029F7u) == 1u) {
+            esi = g_esi;
+            g_esp -= 4; XB32(g_esp) = obj;
+            g_esp -= 4; XB32(g_esp) = 0;      /* a return address its ret pops */
+            g_esi = p;
+            sub_0002D2B0();
+            g_esp += 4;
+            g_esi = esi;
+        }
+    }
+}
+
 void sub_0002D340(void)
 {
     uint32_t obj = XB32(g_esp + 4u);
 
     sub_0002D340_gen();
+    double_second_buttons(obj);
     step_log_frame(obj, g_frame_exact);
+}
+
+/* ── Sound Options' EFFECT: the music's equalizer (RECOMP_MUSIC_EQ=0: off) ──
+ *
+ * With EFFECT on, the console plays the music's three voices (copies of one
+ * buffer) into mix bins 17/18, 19/20 and 21/22 instead of the front speakers
+ * (sub_0005BAE0: L in edx, R in ecx, the voice in ax, which copy at [esp+4];
+ * the switch is 0x004FF770). The disc's DSP image (DDRxDSP.bin) runs a filter
+ * on each bin, and adds all three to the front speakers. recompose does not
+ * run the DSP, so the fronts lost the music.
+ *
+ * The filters are known: sub_0005B8D0 sets them from the sliders through
+ * XAudioSetEffectData, whose arithmetic is the usual peaking equalizer
+ * (A = 10^(dB/40), alpha = sin w sinh(1/2Q)), from the records at
+ *   0x00446DD8 low, 0x00446DA4 mid, 0x00446D70 high: type, Hz, dB, Q
+ * (100 Hz Q 0.95, 2500 Hz Q 0.6, 12000 Hz Q 1; dB is the slider's number).
+ * The dB are taken from the sliders' last values instead (0x00446D64 low,
+ * D60 mid, D5C high): the records start at +6, -26 and -26, and the game
+ * leaves them so while the sliders are still at the 0 it starts them with.
+ *
+ * Here the first copy plays alone, to the speakers EFFECT off gives it and
+ * the reverb and LFE it has with EFFECT on, and its samples go through the
+ * three filters side by side. The other two stay silent: as three host
+ * voices they could drift apart by samples, and their sum would be hollow.
+ * The sum is divided by three, so sliders at 0 sound as loud as EFFECT off.
+ * Added up as they are the three would be 9.5 dB louder and past full scale;
+ * whether the console is that loud was not checked. The filters' shape is the
+ * console's. The rear speakers get the filtered music too, not the dry one. */
+extern void sub_0005BAE0_gen(void);
+extern void sub_0014F37A(void);              /* IDirectSoundBuffer_SetMixBinVolumes */
+extern void hle_dsound_set_pcm_filter(float (*filter)(uint32_t iface, void *pcm, uint32_t frames,
+                                                      uint32_t channels, uint32_t bits,
+                                                      uint32_t rate));
+
+enum { EQ_VOICES = 8 };
+static volatile uint32_t g_eq_voice[EQ_VOICES];     /* the voices with it on */
+
+static int music_eq_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("RECOMP_MUSIC_EQ");
+        on = !(v && !strcmp(v, "0"));
+    }
+    return on;
+}
+
+static void eq_mark(uint32_t iface, int on)
+{
+    int i, spare = -1;
+
+    for (i = 0; i < EQ_VOICES; i++) {
+        if (g_eq_voice[i] == iface) {
+            if (!on) g_eq_voice[i] = 0;
+            return;
+        }
+        if (!g_eq_voice[i]) spare = i;
+    }
+    if (on && spare >= 0)
+        g_eq_voice[spare] = iface;
+}
+
+typedef struct { float b0, b1, b2, a1, a2; } EqBand;
+
+static void eq_band(EqBand *f, double hz, double db, double q, double rate)
+{
+    double a = pow(10.0, db * 0.025), w = 6.283185307179586 * hz / rate;
+    double alpha = sin(w) * sinh(1.0 / (2.0 * q)), n = 1.0 / (1.0 + alpha / a);
+
+    f->b0 = (float)((1.0 + alpha * a) * n);
+    f->b1 = f->a1 = (float)(-2.0 * cos(w) * n);
+    f->b2 = (float)((1.0 - alpha * a) * n);
+    f->a2 = (float)((1.0 - alpha / a) * n);
+}
+
+/* On recompose's sound thread. */
+static float music_eq(uint32_t iface, void *pcm, uint32_t frames, uint32_t channels,
+                      uint32_t bits, uint32_t rate)
+{
+    static const uint32_t rec[3] = { 0x00446DD8u, 0x00446DA4u, 0x00446D70u };
+    static const uint32_t slider[3] = { 0x00446D64u, 0x00446D60u, 0x00446D5Cu };
+    static struct { float db[3], gain; uint32_t rate; EqBand band[3]; float z[3][2][2]; } st[EQ_VOICES];
+    int16_t *s = (int16_t *)pcm;
+    uint32_t i, c, k, n;
+    float db[3], top = 1.0f, scale;
+
+    for (n = 0; n < EQ_VOICES && g_eq_voice[n] != iface; n++)
+        ;
+    if (!iface || n == EQ_VOICES || bits != 16u || channels < 1u || channels > 2u || rate < 30000u)
+        return 1.0f;
+    for (k = 0; k < 3u; k++) {
+        db[k] = (float)(int32_t)XB32(slider[k]);
+        if (!(db[k] > -40.0f)) db[k] = -40.0f;
+        if (db[k] > 24.0f) db[k] = 24.0f;
+    }
+    if (st[n].rate != rate || memcmp(st[n].db, db, sizeof db)) {
+        for (k = 0; k < 3u; k++) {
+            float peak = (float)pow(10.0, db[k] / 20.0);
+            if (peak > top) top = peak;
+            eq_band(&st[n].band[k], XBF(rec[k] + 4u), db[k], XBF(rec[k] + 12u), rate);
+        }
+        st[n].gain = (top + 2.0f) / 3.0f;     /* the most a band's peak adds */
+        st[n].rate = rate;
+        memcpy(st[n].db, db, sizeof db);
+    }
+    scale = 1.0f / (3.0f * st[n].gain);
+    for (i = 0; i < frames; i++)
+        for (c = 0; c < channels; c++, s++) {
+            float x = (float)*s, sum = 0.0f;
+            for (k = 0; k < 3u; k++) {
+                const EqBand *f = &st[n].band[k];
+                float *z = st[n].z[k][c], y = f->b0 * x + z[0];
+                z[0] = f->b1 * x - f->a1 * y + z[1];
+                z[1] = f->b2 * x - f->a2 * y;
+                sum += y;
+            }
+            sum *= scale;
+            *s = (int16_t)(sum > 32767.0f ? 32767 : sum < -32768.0f ? -32768 : lrintf(sum));
+        }
+    return st[n].gain;
+}
+
+void sub_0005BAE0(void)
+{
+    uint32_t voice = g_eax & 0xFFFFu, left = g_edx, right = g_ecx, copy = XB32(g_esp + 4u);
+    uint32_t iface = 0, esp;
+    uint8_t fx = XB8(0x004FF770u);
+    int on = fx && copy != 0xFFFFFFFFu && music_eq_on();
+
+    if (voice != 0xFFu) {
+        uint32_t table = XB32(0x00446E18u + 4u * (voice & 3u));
+        iface = table ? XB32(table + (voice >> 2) * 0x44u) : 0u;
+    }
+    if (on)
+        XB8(0x004FF770u) = 0;                 /* placed as with EFFECT off: the first */
+    sub_0005BAE0_gen();                       /* copy to the fronts, the others nowhere */
+    XB8(0x004FF770u) = fx;
+    if (!iface)
+        return;
+    on = on && copy == 0u;
+    eq_mark(iface, on);
+    if (!on)
+        return;
+    /* The levels the original gives the reverb (3 dB under the left) and the
+     * LFE bin with EFFECT on; the table was just filled for this voice. */
+    XB32(0x001DCA5Cu) = (int32_t)left - 300 < -10000 ? (uint32_t)-10000 : left - 300u;
+    XB32(0x001DCA64u) = right;
+    XB32(0x001DCA54u) = (uint32_t)-10000;     /* bin 18, which the original leaves on */
+    esp = g_esp;
+    g_esp -= 4; XB32(g_esp) = 0x001DCB10u;
+    g_esp -= 4; XB32(g_esp) = iface;
+    g_esp -= 4; XB32(g_esp) = 0;              /* a return address its ret pops */
+    sub_0014F37A();
+    g_esp = esp;
 }
 
 /* ── Movie pictures to the screen, natively (xmv_native.c) ───────────────
@@ -1463,7 +1686,6 @@ void sub_0002C1B0(void)
  * a step past 0 is stopped at 0. sub_0007BA40 is called as many times as 60
  * Hz frames have passed. At 60 fps each is called once a frame as before;
  * above it the scroll moves a pixel at a time, at the console's speed. */
-#define XB16(va) (*(volatile int16_t *)((uintptr_t)(uint32_t)(va) + g_xbox_mem_offset))
 
 /* 60 Hz frames of the guest clock (stopped while the menu holds the game)
  * since *last: 1 on the first call, and 1 after a gap of more than 6 (the
@@ -1948,6 +2170,17 @@ void ddr_judging_install(void)
         "(Perfect +-36.7 ms), so they stay put on every note at any tempo. "
         "The demo and presses made before turning it on keep the console's timing.",
         &g_exact_timing);
+    hle_dsound_set_pcm_filter(music_eq);
+    v = recomp_config_lookup("RECOMP_BOTH_BUTTONS", "both_buttons");
+    g_both_buttons = !(v && (!strcmp(v, "0") || !strcmp(v, "off")));
+    fprintf(stderr, "[DDR] Double on two controllers: %s (both_buttons)\n",
+            g_both_buttons ? "each button of an arrow is a step" : "as the console does");
+    recomp_menu_add_title_option("both_buttons", "D-pad and buttons apart in Double",
+        "For Double on two controllers, where each arrow is on the D-pad and on a face button "
+        "(X left, A down, Y up, B right). Off: the console's way, the two are one arrow, so "
+        "with one held, pressing the other does nothing and its note is missed. On: each "
+        "press is a step, as it already is in every other mode.",
+        &g_both_buttons);
     {
         extern void step_log_install(void);   /* step_log.c: Debug > Save step logs */
         step_log_install();
@@ -1988,13 +2221,13 @@ void ddr_judging_install(void)
             "frame_cap", "60", "frame_adaptive", "0", "vrr", "0",
             "resolution_scale", "1", "widescreen", "0",
             "smooth_scroll", "0", "instant_judge", "0", "exact_timing", "0", "clap_once", "0",
-            "fast_loading", "0", "low_latency", "0", "audio_sync", "1", NULL
+            "both_buttons", "0", "fast_loading", "0", "low_latency", "0", "audio_sync", "1", NULL
         };
         static const char *const k_modern[] = {
             "frame_cap", "display", "frame_adaptive", "1", "vrr", "1",
             "resolution_scale", "3", "widescreen", "0",
             "smooth_scroll", "1", "instant_judge", "1", "exact_timing", "1", "clap_once", "1",
-            "fast_loading", "1", "low_latency", "1", "audio_sync", "1", NULL
+            "both_buttons", "1", "fast_loading", "1", "low_latency", "1", "audio_sync", "1", NULL
         };
         recomp_menu_add_preset("Original Game",
             "As on the console: 60 Hz with late frames waiting for the next vblank, 640x480, "

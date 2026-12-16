@@ -24,6 +24,24 @@ add_compile_definitions(
     NOMINMAX
 )
 
+# ── Visual Studio's Clang (clang-cl, cmake -T ClangCL) ──────────
+#
+# Set here for the runtime too. Music select runs about a fifth faster than
+# with MSVC, but only with the first of these:
+#  /Zc:tlsGuards-  without it clang-cl puts a check for an uninitialised
+#                  thread variable before every use of one it did not define
+#                  itself, and the lifted code's registers are one (g_cpu): the
+#                  program was 74 MB instead of 19 and slower than MSVC's.
+#                  Nothing here needs it: the check is for DLLs loaded after
+#                  a thread has started.
+#  -fwrapv, -ffp-contract=off  what lifted_code.cmake gives clang elsewhere and
+#                  leaves out for anything that looks like MSVC.
+if(MSVC AND CMAKE_C_COMPILER_ID STREQUAL "Clang")
+    add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/Zc:tlsGuards->
+                        $<$<COMPILE_LANGUAGE:C,CXX>:/clang:-fwrapv>
+                        $<$<COMPILE_LANGUAGE:C,CXX>:/clang:-ffp-contract=off>)
+endif()
+
 # ── xboxrecomp toolkit ──────────────────────────────────────────
 #
 # recompose (an xboxrecomp fork) in recompose/, which scripts/build.py fetches

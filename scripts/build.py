@@ -29,6 +29,9 @@ What it does, each step skipped when its result is already there and current:
      only.
 
     --vulkan          fetch DXC if it is missing, without asking
+    --msvc            Windows: build with Microsoft's compiler even when Visual
+                      Studio's own Clang is installed (it is used when it is
+                      there: the recompiled game runs about a fifth faster)
     --no-vulkan       neither ask nor fetch; build without Vulkan if DXC is missing
 
 Nothing else is downloaded, and nothing is written inside rom/ or, once
@@ -89,11 +92,8 @@ def sha1(path):
     return h.hexdigest()
 
 
-def find_cmake():
-    """CMake on PATH, else the one Visual Studio (or its Build Tools) bundles."""
-    found = shutil.which("cmake")
-    if found or not WINDOWS:
-        return found
+def find_vs():
+    """The newest Visual Studio (or Build Tools) with the C++ tools, or None."""
     vswhere = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
                    "Microsoft Visual Studio", "Installer", "vswhere.exe")
     if not vswhere.is_file():
@@ -101,10 +101,26 @@ def find_cmake():
     r = subprocess.run([str(vswhere), "-latest", "-products", "*", "-requires",
                         "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
                         "-property", "installationPath"], capture_output=True, text=True)
-    vs = r.stdout.strip().splitlines()[0] if r.returncode == 0 and r.stdout.strip() else ""
-    bundled = Path(vs, "Common7", "IDE", "CommonExtensions", "Microsoft", "CMake",
-                   "CMake", "bin", "cmake.exe") if vs else None
+    return Path(r.stdout.strip().splitlines()[0]) if r.returncode == 0 and r.stdout.strip() else None
+
+
+def find_cmake():
+    """CMake on PATH, else the one Visual Studio (or its Build Tools) bundles."""
+    found = shutil.which("cmake")
+    if found or not WINDOWS:
+        return found
+    vs = find_vs()
+    bundled = vs and vs / "Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe"
     return str(bundled) if bundled and bundled.is_file() else None
+
+
+def has_clang_cl():
+    """Whether Visual Studio has Clang and the MSBuild toolset that runs it: the
+    components "C++ Clang Compiler for Windows" and "MSBuild support for LLVM
+    (clang-cl) toolset"."""
+    vs = find_vs()
+    return bool(vs and (vs / "VC/Tools/Llvm/x64/bin/clang-cl.exe").is_file() and
+                any(vs.glob("MSBuild/Microsoft/VC/*/Platforms/x64/PlatformToolsets/ClangCL")))
 
 
 def find_iso(explicit):
@@ -298,6 +314,12 @@ def build(recompose, cmake, args):
     if first:
         if WINDOWS:
             argv += ["-A", "x64"]            # the newest Visual Studio CMake knows
+            # Only for a new build folder: CMake cannot change the compiler of
+            # one it has configured. To change it, delete build/CMakeCache.txt
+            # and build/CMakeFiles.
+            if not args.msvc and has_clang_cl():
+                argv += ["-T", "ClangCL"]
+                print("  compiler: Visual Studio's Clang", flush=True)
         else:
             if shutil.which("ninja"):
                 argv += ["-G", "Ninja"]
@@ -316,6 +338,8 @@ def main():
     ap.add_argument("--recompose", help="another recompose checkout (default: recompose/, which scripts/build.py fetches)")
     ap.add_argument("--vulkan", action="store_true",
                     help="fetch DXC for the Vulkan renderer if it is missing, without asking")
+    ap.add_argument("--msvc", action="store_true",
+                    help="Windows: use Microsoft's compiler even when Visual Studio's Clang is installed")
     ap.add_argument("--no-vulkan", action="store_true",
                     help="do not ask about or fetch DXC; without it, Direct3D 11 only")
     args = ap.parse_args()

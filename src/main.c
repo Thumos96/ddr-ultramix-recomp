@@ -523,12 +523,205 @@ static const char *const g_title_settings[] = {
      * check claps again on later frames of a note's tick, so claps pile up
      * at high frame rates. `clap_once = 0` keeps the console's check. */
     "clap_once", "1",
+    /* Double on two controllers (recomp_manual.c, sub_0002D340): an arrow's
+     * D-pad direction and face button are each a step, as in the other modes.
+     * `both_buttons = 0` merges them, as the console does. */
+    "both_buttons", "1",
     /* Fast loading (recomp_manual.c, sub_0006F390): off, a song loads one
      * step per 60 Hz frame, as on the console, at any frame rate; on, as
      * fast as the PC reads. In the in-game menu's Emulation tab. */
     "fast_loading", "0",
     NULL
 };
+
+/* ============================================================
+ * Xbox LIVE > New Account: a reboot, or an app of the player's choice
+ *
+ * To sign a new account up, the game writes a launch data page naming the
+ * disc's dashupdate.xbe (type 1, reason word 7) and calls HalReturnToFirmware
+ * to reboot into it. That image is not recompiled and Xbox Live is not
+ * emulated, so recompose found nothing to start and the process ended.
+ * launch_map now sends dashupdate.xbe somewhere:
+ *
+ *   new_account_app = <program>          [RECOMP_NEW_ACCOUNT_APP]
+ *
+ * Empty (the default): this executable, with the same game folder, and the
+ * game boots again. Set: that program instead (a relative path is taken
+ * from this executable's folder), for anyone who writes one that handles
+ * Xbox Live. It starts with, in its environment:
+ *   RECOMP_LAUNCH_DATA  the game's 4 KB launch data page, hex
+ *   RECOMP_GAME_DIR     the game folder ("<program>|<folder>" names another)
+ *   RECOMP_RETURN_TO    "<title id>=<this exe>|<game folder>", to go back
+ * The in-game menu (Emulation tab) and the launcher (scripts/launcher.py)
+ * both set new_account_app; a change in the menu counts from the next
+ * New Account. A launch_map entry of its own for dashupdate.xbe wins over
+ * both.
+ *
+ * The page the game wrote is for the dashboard, so a boot that is handed it
+ * drops it and starts the way a first boot does.
+ * ============================================================ */
+#define DDR_SIGNUP_IMAGE "dashupdate.xbe"
+
+static void ddr_set_env(const char *name, const char *value)
+{
+#ifdef _WIN32
+    _putenv_s(name, value ? value : "");    /* "" removes it */
+#else
+    if (value)
+        setenv(name, value, 1);
+    else
+        unsetenv(name);
+#endif
+}
+
+/* Whether `s` ends with `tail`, ignoring case. */
+static int ddr_ends_with_nocase(const char *s, const char *tail)
+{
+    size_t n = strlen(s), k = strlen(tail), i;
+
+    if (k > n)
+        return 0;
+    for (i = 0; i < k; i++) {
+        char a = s[n - k + i], b = tail[i];
+        if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+        if (a != b)
+            return 0;
+    }
+    return 1;
+}
+
+/* Whether `s` holds `part` (lower case), ignoring case. */
+static int ddr_contains_nocase(const char *s, const char *part)
+{
+    size_t k = strlen(part);
+
+    for (; *s; s++) {
+        size_t i;
+        for (i = 0; i < k; i++) {
+            char a = s[i];
+            if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+            if (a != part[i])
+                break;
+        }
+        if (i == k)
+            return 1;
+    }
+    return 0;
+}
+
+/* Whether a path names its folder from the root or a drive. */
+static int ddr_path_is_absolute(const char *p)
+{
+    return p[0] == '/' || p[0] == '\\' ||
+           (((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':');
+}
+
+/* launch_map as it was before this game added its entry: from the settings
+ * file or the environment at the first start, carried to a reboot (which
+ * inherits the environment, entry and all) in RECOMP_DDR_USER_LAUNCH_MAP,
+ * "m:" first so that an empty one is still set. */
+static char g_user_map[3072];
+static int g_user_map_wins;            /* it has its own dashupdate.xbe entry */
+
+/* Puts this game's dashupdate.xbe entry in RECOMP_LAUNCH_MAP, for `app`
+ * (new_account_app; empty: this executable). At start-up and when the
+ * in-game menu changes the setting. */
+static void ddr_new_account_apply(const char *app)
+{
+    char exe[MAX_PATH], target[2048], value[2048 + 3072 + 32];
+    size_t n;
+
+    if (g_user_map_wins || !host_exe_path(exe, sizeof exe))
+        return;
+    while (app && (*app == ' ' || *app == '"'))
+        app++;
+    if (app && *app) {
+        char dir[MAX_PATH];
+
+        if (ddr_path_is_absolute(app)) {
+            snprintf(target, sizeof target, "%s", app);
+        } else {
+            snprintf(dir, sizeof dir, "%s", exe);
+            host_path_dirname(dir);
+            snprintf(target, sizeof target, "%s\\%s", dir, app);
+        }
+        n = strlen(target);
+        while (n && (target[n - 1] == ' ' || target[n - 1] == '"'))
+            target[--n] = '\0';
+        if (!strchr(target, '|')) {
+            n = strlen(target);
+            snprintf(target + n, sizeof target - n, "|%s", g_game_dir);
+        }
+        xbox_path_normalize(target);
+    } else {
+        snprintf(target, sizeof target, "%s|%s", exe, g_game_dir);
+    }
+    /* launch_map splits entries at ';'. */
+    if (strchr(target, ';')) {
+        fprintf(stderr, "[DDR] New Account: '%s' has a ';', which launch_map cannot"
+                        " hold; the game will close there instead\n", target);
+        ddr_set_env("RECOMP_LAUNCH_MAP", g_user_map[0] ? g_user_map : NULL);
+        return;
+    }
+    if (app && *app)
+        printf("[DDR] Xbox LIVE > New Account starts %s\n", target);
+    /* First: an entry is matched by the path's tail, so a later
+     * "update.xbe" would match dashupdate.xbe too. */
+    snprintf(value, sizeof value, DDR_SIGNUP_IMAGE "=%s%s%s", target,
+             g_user_map[0] ? ";" : "", g_user_map);
+    ddr_set_env("RECOMP_LAUNCH_MAP", value);
+}
+
+/* Before xbox_kernel_init, which reads RECOMP_LAUNCH_DATA, and after the
+ * title ID is set, so the settings come from this game's settings file. */
+static void ddr_new_account_install(void)
+{
+    extern void recomp_menu_add_title_text_option(const char *key, const char *label,
+                                                  const char *help,
+                                                  void (*changed)(const char *value));
+    const char *carried = getenv("RECOMP_LAUNCH_DATA");
+    const char *saved = getenv("RECOMP_DDR_USER_LAUNCH_MAP");
+    char path[520], keep[3072 + 3];
+    size_t i;
+
+    /* The boot after New Account: the page names dashupdate.xbe from +8. */
+    if (carried && strlen(carried) == 2 * 0x1000) {
+        for (i = 0; i < sizeof path - 1; i++) {
+            unsigned v = 0;
+            if (sscanf(carried + 2 * (8 + i), "%2x", &v) != 1 || v == 0)
+                break;
+            path[i] = (char)v;
+        }
+        path[i] = '\0';
+        if (ddr_ends_with_nocase(path, DDR_SIGNUP_IMAGE)) {
+            ddr_set_env("RECOMP_LAUNCH_DATA", NULL);
+            printf("[DDR] Rebooted after Xbox LIVE > New Account (Xbox Live is not"
+                   " available); starting without the dashboard's launch data\n");
+        }
+    }
+
+    if (saved && !strncmp(saved, "m:", 2)) {
+        snprintf(g_user_map, sizeof g_user_map, "%s", saved + 2);
+    } else {
+        const char *map = recomp_config_lookup("RECOMP_LAUNCH_MAP", "launch_map");
+        snprintf(g_user_map, sizeof g_user_map, "%s", map ? map : "");
+        snprintf(keep, sizeof keep, "m:%s", g_user_map);
+        ddr_set_env("RECOMP_DDR_USER_LAUNCH_MAP", keep);
+    }
+    /* Someone's own entry for it wins. */
+    g_user_map_wins = ddr_contains_nocase(g_user_map, DDR_SIGNUP_IMAGE "=");
+
+    ddr_new_account_apply(recomp_config_lookup("RECOMP_NEW_ACCOUNT_APP", "new_account_app"));
+    recomp_menu_add_title_text_option("new_account_app", "Xbox LIVE > New Account starts",
+        g_user_map_wins
+        ? "launch_map in the settings file names a program for dashupdate.xbe, and that one "
+          "starts instead of anything here."
+        : "Empty: the game restarts, since Xbox Live is not available. Or the path of a "
+          "program to start instead (relative to the game's .exe), such as one that "
+          "handles Xbox Live. Used from the next time you choose New Account.",
+        ddr_new_account_apply);
+}
 
 /* The title, start to finish: the same on every host. On POSIX it runs on a
  * thread of its own (host_main_posix), so the process's main thread is free
@@ -658,6 +851,8 @@ static int title_main(int argc, char **argv)
      * that is titles/default.conf, kept for the whole run -- every setting,
      * Show FPS included, was then read from the wrong file. */
     { extern void ddr_judging_install(void); ddr_judging_install(); }
+    /* Xbox LIVE > New Account: a reboot, or new_account_app (above). */
+    ddr_new_account_install();
 
     /* The layout has copied out everything it needs (headers, sections,
      * certificate, TLS directory) into guest memory and its own statics,
