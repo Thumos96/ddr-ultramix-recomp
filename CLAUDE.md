@@ -702,6 +702,25 @@ First done on 2026-11-29, with `XBOXRECOMP_VULKAN=OFF` (D3D11 only, no DXC found
   - **Speed (recompose, from Ultramix 2's copy):** register cache in the lifted code (`tools/recomp/regcache.py`; `RECOMP_LIFT_REGCACHE=0` for the lift turns it off), merged draws, guarded indirect calls, faster texture checksums, replacement hashes only with replacements; and Visual Studio's Clang (`build.py` uses it for a new build folder when installed, `--msvc` for Microsoft's; needs `/Zc:tlsGuards-`, see `CMakeLists.txt`). Also its viewport clip (`RECOMP_VIEWPORT_CLIP`). `gen_xmv_fast.py` was adapted to the cached form. Uncapped, D3D11, ABI checks on, two alternating runs of each: menus to music select 1,169-1,203 fps before, 1,442-1,447 after; into a song 1,183-1,195 before, 1,478-1,499 after.
   - **Checked on that build:** one chart (182 notes, presses at fixed offsets through every grade) replayed in the old and new programs: 178 of 181 grades the same, the other three one tick either side of a window's edge; the whole song to CLEARED; Versus, Double, Battle, Workout, Edit Mode, Records and Options at 60 fps, no new ABI report, no failed draw; a song on Vulkan. Not checked: real controllers, long play, Xbox LIVE, Linux, 5.1 output.
 - **Build cores (2026-12-16, the user's request):** `scripts/build.py` runs half as many compilers (and lift processes) at once as there are logical CPUs (`--jobs N` for another number), and keeps itself on that many CPUs by process affinity, the last ones, so never on the first core; everything it starts inherits that (`use_cores`, `first_core`: both threads of core 0 on an SMT CPU). The affinity is the real limit: one `cl.exe` runs several threads, and four of them kept nearly 7 cores busy. Visual Studio builds go one project at a time (`/m:1 /p:CL_MPCount=N /nodeReuse:false`), since it multiplies projects by compilers. Full clean build on an 8-core PC: 119 s, 4 compilers at most, on cores 4-7 only. Not run: an SMT CPU, a whole build on Linux, more than 64 CPUs (no affinity there). The same code is in Ultramix 2's `build.py` and Shrek Extra Large's `build_cores.py`.
+- **Other long-session fixes (2026-12-19, the user's request; same in all three games).**
+  - **Precise clock** (`precise_clock`, `RECOMP_PRECISE_CLOCK`, on; Original Game preset off; Emulation tab;
+    `src/recomp_manual.c`). The game's clock (`0x0043E270`) is whole ms, but some animations put it in a 32-bit float
+    as seconds before they subtract: steps of 2 ms after 4.5 hours, 8 ms after 18, as on the console. With the
+    option on those places use the clock itself: 32 `subss`, mostly menu panels and text, and the waving line of text (`0x00026200`). Off is the console's result, bit for bit.
+    What is worked out on the x87 stack was exact already, and a start time kept as a float only shifts an
+    animation by a constant.
+  - **`RECOMP_FLOAT_SUB_HOOK(0xVA)`** (recompose, generic: `manual_scan.py`, `lifter.py`): a line of its own in
+    `recomp_manual.c`; the lifted `subss` there calls the title's `recomp_float_sub_hook(va, a, b)`. Lift again
+    (`--from lift`) after adding one.
+  - **Pipelines** (`rhi_vulkan.c`, `pipes_drop`): those of a destroyed shader or vertex layout are freed, and past
+    512 the longest unused go, never one used in the last 600 frames. Freed through the trash, so after the GPU
+    has finished with them. Tested with the limit at 8 in trial builds; the validation layer is not installed here,
+    so not checked with it.
+  - **Counters:** critical-section reports (`kernel_rtl.c`) stop counting at 17; stream pauses
+    (`hle_dsound_stream.c`) are 64-bit. Not tested near their limits.
+  - **Checked** at a guest clock of 5 and 24 hours (moved through `g_off` in `guest_clock.c`): a frame's step was off by up to 6.8 ms at 24 hours and 1.0 at 5 with it off, under 0.001 ms with it on, at the 13 places the runs reached (menus and songs); the other 20 use the same code.
+  - **Scripted runs:** windowed, `RECOMP_FPS_CAP=60`, `RECOMP_VRR=0`, closed with WM_CLOSE instead of killed,
+    and as few as will do. Uncapped only where the test needs it.
 - **Slowdown after a long session on Vulkan: fixed in recompose** (2026-12-19, the user's OK;
   `recompose/src/d3d/rhi_vulkan.c`, `trace_on`; found in Ultramix 3, whose frame time jumped from under
   1 ms to 10-43 ms after 105 minutes uncapped and stayed there). The debug trace's (`RECOMP_VK_TRACE`) line

@@ -531,6 +531,10 @@ static const char *const g_title_settings[] = {
      * step per 60 Hz frame, as on the console, at any frame rate; on, as
      * fast as the PC reads. In the in-game menu's Emulation tab. */
     "fast_loading", "0",
+    /* Precise clock in long sessions (recomp_manual.c): `precise_clock = 0`
+     * rounds the animation clock to a float, as the console does. In the
+     * in-game menu's Emulation tab. */
+    "precise_clock", "1",
     NULL
 };
 

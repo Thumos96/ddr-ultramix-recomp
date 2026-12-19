@@ -2140,6 +2140,94 @@ void sub_0002C5C0(void)
     load_steps(sub_0002C5C0_gen, &last, &due, returned_any);
 }
 
+/* ── Precise clock in long sessions (precise_clock; RECOMP_PRECISE_CLOCK) ─
+ *
+ * The game's clock is whole ms since it started (0x0043E270), and animations ask
+ * for it in seconds. Where that is worked out and used on the x87 stack it is
+ * exact. Where it is first put in a float it is not: a float holds 24 bits, so
+ * past 4.5 hours it moves in steps of 2 ms, past 9 hours 4, past 18 hours 8,
+ * and what is drawn from it moves unevenly. The console does the same.
+ * The places that do this were found by listing every conversion of the
+ * clock to a float. With the option on, each one that is drawn works its
+ * difference out again from the clock itself: exact_now() knows the value by
+ * its being the clock rounded to a float, and leaves any other alone.
+ * Start times kept in memory stay floats. They are read back as stored, so
+ * that shifts an animation as a whole by at most half a step, and stays even. */
+volatile int g_precise_clock = 1;
+
+#define RECOMP_FLOAT_SUB_HOOK(va)             /* read by recompose's manual_scan.py */
+RECOMP_FLOAT_SUB_HOOK(0x0001B16B)
+RECOMP_FLOAT_SUB_HOOK(0x0001B382)
+RECOMP_FLOAT_SUB_HOOK(0x0001BD49)
+RECOMP_FLOAT_SUB_HOOK(0x0001D11C)
+RECOMP_FLOAT_SUB_HOOK(0x0001E97B)
+RECOMP_FLOAT_SUB_HOOK(0x0001ED2F)
+RECOMP_FLOAT_SUB_HOOK(0x00023A7D)
+RECOMP_FLOAT_SUB_HOOK(0x00025785)
+RECOMP_FLOAT_SUB_HOOK(0x000360E1)
+RECOMP_FLOAT_SUB_HOOK(0x00040243)
+RECOMP_FLOAT_SUB_HOOK(0x00040A3A)
+RECOMP_FLOAT_SUB_HOOK(0x00042C92)
+RECOMP_FLOAT_SUB_HOOK(0x00046191)
+RECOMP_FLOAT_SUB_HOOK(0x00046230)
+RECOMP_FLOAT_SUB_HOOK(0x000464F1)
+RECOMP_FLOAT_SUB_HOOK(0x0004AB82)
+RECOMP_FLOAT_SUB_HOOK(0x0004C1AE)
+RECOMP_FLOAT_SUB_HOOK(0x0004C599)
+RECOMP_FLOAT_SUB_HOOK(0x0004C861)
+RECOMP_FLOAT_SUB_HOOK(0x000520F5)
+RECOMP_FLOAT_SUB_HOOK(0x00052317)
+RECOMP_FLOAT_SUB_HOOK(0x000527CB)
+RECOMP_FLOAT_SUB_HOOK(0x000528BB)
+RECOMP_FLOAT_SUB_HOOK(0x00052B7F)
+RECOMP_FLOAT_SUB_HOOK(0x00052C71)
+RECOMP_FLOAT_SUB_HOOK(0x00052FBB)
+RECOMP_FLOAT_SUB_HOOK(0x000532FD)
+RECOMP_FLOAT_SUB_HOOK(0x00053560)
+RECOMP_FLOAT_SUB_HOOK(0x0005577B)
+RECOMP_FLOAT_SUB_HOOK(0x00056374)
+RECOMP_FLOAT_SUB_HOOK(0x00058ABD)
+RECOMP_FLOAT_SUB_HOOK(0x00080665)
+
+/* The clock times `scale`, unrounded, if `rounded` is that as a float. */
+static int exact_now(float rounded, double scale, double *now)
+{
+    static const uint32_t clocks[] = { 0x0043E270u };
+    uint32_t i;
+
+    for (i = 0; g_precise_clock && i < sizeof clocks / sizeof clocks[0]; i++) {
+        *now = XB32(clocks[i]) * scale;
+        if ((float)*now == rounded)
+            return 1;
+    }
+    return 0;
+}
+
+float recomp_float_sub_hook(uint32_t va, float a, float b)
+{
+    double now;
+
+    (void)va;
+    return exact_now(a, 0.001f, &now) ? (float)(now - b) : a - b;
+}
+
+/* sub_00026200 draws a line of text as a wave, its phase 20 radians a second
+ * since the game started, in a float: steps of 1/8 radian after a day. It gets
+ * the same phase from a time within the last 50 turns instead (to 0.01
+ * radian). Nothing it calls reads the clock. */
+extern void sub_00026200_gen(void);
+
+void sub_00026200(void)
+{
+    const double turns_ms = 100.0 * 3.141592653589793 / 0.02;
+    uint32_t ms = XB32(0x0043E270u);
+
+    if (g_precise_clock)
+        XB32(0x0043E270u) = (uint32_t)(fmod((double)ms, turns_ms) + 0.5);
+    sub_00026200_gen();
+    XB32(0x0043E270u) = ms;
+}
+
 void ddr_judging_install(void)
 {
     extern const char *recomp_config_lookup(const char *env_name, const char *key);
@@ -2213,6 +2301,14 @@ void ddr_judging_install(void)
             "frame rate (before, a higher frame rate loaded faster).",
             &g_fast_loading);
 
+        v = recomp_config_lookup("RECOMP_PRECISE_CLOCK", "precise_clock");
+        g_precise_clock = !(v && (!strcmp(v, "0") || !strcmp(v, "off")));
+        recomp_menu_add_title_option("precise_clock", "Precise clock in long sessions",
+            "On: animations stay even however long the game has been running. Off: the console's "
+            "way. It rounds its clock more the longer it runs, to 2 ms after 4.5 hours and 8 ms "
+            "after 18, so some menu panels and text move unevenly. No difference in a short session.",
+            &g_precise_clock);
+
         /* The presets (in-game menu, Emulation tab) and the first start's
          * welcome. Original Game: the console as it was, with only the PC's
          * own output lag taken out (audio_sync). Modern PC: everything this
@@ -2221,13 +2317,15 @@ void ddr_judging_install(void)
             "frame_cap", "60", "frame_adaptive", "0", "vrr", "0",
             "resolution_scale", "1", "widescreen", "0",
             "smooth_scroll", "0", "instant_judge", "0", "exact_timing", "0", "clap_once", "0",
-            "both_buttons", "0", "fast_loading", "0", "low_latency", "0", "audio_sync", "1", NULL
+            "both_buttons", "0", "fast_loading", "0", "precise_clock", "0",
+            "low_latency", "0", "audio_sync", "1", NULL
         };
         static const char *const k_modern[] = {
             "frame_cap", "display", "frame_adaptive", "1", "vrr", "1",
             "resolution_scale", "3", "widescreen", "0",
             "smooth_scroll", "1", "instant_judge", "1", "exact_timing", "1", "clap_once", "1",
-            "both_buttons", "1", "fast_loading", "1", "low_latency", "1", "audio_sync", "1", NULL
+            "both_buttons", "1", "fast_loading", "1", "precise_clock", "1",
+            "low_latency", "1", "audio_sync", "1", NULL
         };
         recomp_menu_add_preset("Original Game",
             "As on the console: 60 Hz with late frames waiting for the next vblank, 640x480, "
