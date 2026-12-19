@@ -3796,6 +3796,36 @@ index 3a62a46..2b6c824 100644
  };
  
  #endif /* _WIN32 */
+diff --git a/src/d3d/rhi_vulkan.c b/src/d3d/rhi_vulkan.c
+index 7919d67..7b9c7c8 100644
+--- a/src/d3d/rhi_vulkan.c
++++ b/src/d3d/rhi_vulkan.c
+@@ -1111,7 +1111,12 @@ static int env_on(const char *name)
+ /* RECOMP_VK_TRACE=1: every image, upload and sampler as it is made, for
+  * telling a format or sampling difference from a drawing one when a
+  * replay differs between backends. The first 400 lines, or as many as a
+- * number larger than 1 says. */
++ * number larger than 1 says.
++ *
++ * Counts only the lines it lets through. This is asked for every binding of
++ * every draw, trace or no trace: counting every call wrapped the int after
++ * 2^31 of them (under two hours of an uncapped game), which made it less
++ * than any limit and turned the trace on for good, at 30 frames a second. */
+ static int trace_on(void)
+ {
+     static int limit = -1, lines;
+@@ -1119,7 +1124,10 @@ static int trace_on(void)
+         const char *v = getenv("RECOMP_VK_TRACE");
+         limit = !env_on("RECOMP_VK_TRACE") ? 0 : atoi(v) > 1 ? atoi(v) : 400;
+     }
+-    return lines++ < limit;
++    if (lines >= limit)
++        return 0;
++    lines++;
++    return 1;
+ }
+ 
+ static int has_instance_ext(const char *name)
 diff --git a/src/hle/audio_output.h b/src/hle/audio_output.h
 index 7475a15..1c34744 100644
 --- a/src/hle/audio_output.h
