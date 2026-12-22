@@ -2321,7 +2321,7 @@ void ddr_judging_install(void)
             "low_latency", "0", "audio_sync", "1", NULL
         };
         static const char *const k_modern[] = {
-            "frame_cap", "display", "frame_adaptive", "1", "vrr", "1",
+            "frame_cap", "144", "frame_adaptive", "1", "vrr", "1",
             "resolution_scale", "3", "widescreen", "0",
             "smooth_scroll", "1", "instant_judge", "1", "exact_timing", "1", "clap_once", "1",
             "both_buttons", "1", "fast_loading", "1", "precise_clock", "1",
@@ -2333,7 +2333,7 @@ void ddr_judging_install(void)
             "counts, shown once it is final; times in whole 1/150 s).",
             k_original);
         recomp_menu_add_preset("Modern PC",
-            "Your display's refresh rate, 3x resolution, smooth arrows, hits judged and shown "
+            "144 fps, 3x resolution, smooth arrows, hits judged and shown "
             "the moment you press (as in ITGMania), exact timing, and the lowest input latency.",
             k_modern);
         recomp_menu_set_welcome("Dance Dance Revolution Ultramix",
